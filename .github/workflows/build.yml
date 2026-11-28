@@ -2,35 +2,32 @@ name: build
 
 on:
   push:
-    branches: [ main, test ]
-    tags: [ 'v*' ]
+    branches:
+      - main
+      - test
+    tags:
+      - "v*"
   pull_request:
   workflow_dispatch:
 
 jobs:
-  # 1) MFS 主机侧回归（GCC，行为验证）
   mfs-host-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build & run MFS host regression
+      - name: Build and run MFS host regression
         working-directory: mfs
         run: CC=gcc sh build.sh
 
-  # 2) 内核混合构建 + 宿主单测（Rust/C/asm 同链）
   kernel:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y nasm clang binutils
+        run: sudo apt-get update && sudo apt-get install -y nasm clang binutils
       - uses: dtolnay/rust-toolchain@stable
       - name: Host unit tests
-        run: |
-          rustc --edition 2021 --test tools/test_root.rs -o /tmp/mim_t
-          /tmp/mim_t
+        run: rustc --edition 2021 --test tools/test_root.rs -o /tmp/mim_t && /tmp/mim_t
       - name: Kernel build
         run: make kernel.elf
       - uses: actions/upload-artifact@v4
@@ -39,26 +36,20 @@ jobs:
           path: kernel.elf
           if-no-files-found: warn
 
-  # 3) MFS 规范形态构建（MSVC /Za C89，PE /FIXED /BASE:0x400078 → 提取 .text）
   mfs-flat:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
-      - name: Compile (spec 5.1: cl /Za /kernel /GS- /Gs9999999 /Zl)
+      - name: Compile with MSVC C89
         working-directory: mfs
         shell: cmd
-        run: |
-          cl /c /nologo /Za /kernel /GS- /Gs9999999 /Zl /O1 /Gy /D_CRT_SECURE_NO_WARNINGS ^
-             mfs_win.c mfs_base.c mfs_tree.c mfs_ops.c mfs_log.c mfs_compact.c mfs_mkmfs.c
-      - name: Link /FIXED /BASE:0x400078 (no CRT)
+        run: cl /c /nologo /Za /kernel /GS- /Gs9999999 /Zl /O1 /Gy mfs_win.c mfs_base.c mfs_tree.c mfs_ops.c mfs_log.c mfs_compact.c mfs_mkmfs.c
+      - name: Link fixed base
         working-directory: mfs
         shell: cmd
-        run: |
-          link /nologo /FIXED /BASE:0x400078 /ENTRY:mfs_main /SUBSYSTEM:NATIVE /NODEFAULTLIB ^
-               /OUT:mfs.exe mfs_win.obj mfs_base.obj mfs_tree.obj mfs_ops.obj ^
-               mfs_log.obj mfs_compact.obj mfs_mkmfs.obj
-      - name: Extract .text → mfs.bin (flat)
+        run: link /nologo /FIXED /BASE:0x400078 /ENTRY:mfs_main /SUBSYSTEM:NATIVE /NODEFAULTLIB /OUT:mfs.exe mfs_win.obj mfs_base.obj mfs_tree.obj mfs_ops.obj mfs_log.obj mfs_compact.obj mfs_mkmfs.obj
+      - name: Extract text section
         working-directory: mfs
         shell: cmd
         run: llvm-objcopy -O binary --only-section=.text mfs.exe mfs.bin
@@ -72,10 +63,11 @@ jobs:
           path: mfs/mfs.bin
           if-no-files-found: error
 
-  # 4) 预览版发布（打 v* 标签即出，1.0 之前都用 -preview 后缀）
   preview-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [ mfs-host-tests, mfs-flat ]
+    needs:
+      - mfs-host-tests
+      - mfs-flat
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -84,18 +76,11 @@ jobs:
         with:
           path: artifacts
       - name: List artifacts
-        run: find artifacts -type f -printf '%p (%s bytes)\n'
+        run: find artifacts -type f
       - uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
-          body: |
-            预览版构建（1.0 之前为 -preview）。
-
-            产物：
-            - `mfs.bin`：MimicryFS 平坦镜像（规范 5.1/5.2 形态，装到 0x400000、代码落在 0x400078）
-            - `kernel.elf`：内核混合构建产物（Rust + C + asm）
-
-            验证：MFS 主机侧 9 组回归 + 81 项宿主单测（见 Actions 日志）。
+          body: "Preview build before 1.0. Assets: mfs.bin (spec 5.1/5.2 flat image), kernel.elf."
           files: |
             artifacts/mfs-flat/mfs.bin
             artifacts/kernel-elf/kernel.elf
