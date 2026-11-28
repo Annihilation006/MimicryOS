@@ -34,6 +34,7 @@
 | 行 14 | 绿色 `SPAWN OK` | 被 spawn 的进程自己画的 |
 | 行 15 | `S:007` | 运行时 spawn 的槽号（死槽复用）|
 | 行 16 | `B OK` | 用户态堆分配-写-读回 |
+| 行 21 | `MFS RING3 OK` | ring3 MFS 块设备闭环: 格式化→挂载→建文件→写→卸载→重挂→读回校验 |
 
 ## shell 命令
 
@@ -43,7 +44,7 @@
 run <file> [arg]    把 tmpfs 里的 ELF 文件装载为新任务, 打印槽号
 ```
 
-## 架构（test 分支新增，全部 no_std Rust）
+## 架构（test 分支新增）
 
 ```
 kernel.c (你的) ──3 个钩子──┬─ rust_tick_hook       每 tick 睡眠唤醒
@@ -61,10 +62,13 @@ tmpfs       = 内存文件系统 (8文件×256B)
 elf/elfprog = ELF64 解析 + 位置无关镜像 + 运行时装载
 translator  = 用户态 VFS 翻译器协议 (OPEN/READ/WRITE/STAT)
 userland1-5 = 六个 ring3 任务 (见上表)
+ata.S       = ATA PIO 块设备 (LBA28, 逐扇区等 DRQ), 经 SYS_BLKRD/BLKWR 暴露
+mfs/        = MFS 规范实现 (C89), MSVC 编译为平铺镜像, 装载为 ring3 服务
 ```
 
 系统调用号：0 read · 1 write/画点 · 2 字形 · 4/5 IPC · 6/7/8 文件
-· 9/10 VMO · 11 spawn · 12 yield · 13 fill · 14 sleep · 15 brk · 60 exit
+· 9/10 VMO · 11 spawn · 12 yield · 13 fill · 14 sleep · 15 brk · 16 wait
+· 17/18 块设备读写 · 60 exit
 
 ## 构建 / 测试
 
@@ -73,7 +77,7 @@ mkbootimg(bootboot)。
 
 ```
 make                        # 内核混合构建 C+asm+Rust
-bash tools/ci.sh            # 全套: 77 项宿主单测 + 构建 + QEMU 启动 + 屏幕检查
+bash tools/ci.sh            # 全套: 81 项宿主单测 + 构建 + QEMU 启动 + 屏幕检查
 rustc --edition 2021 --test tools/test_root.rs -o /tmp/t && /tmp/t
 ```
 
@@ -87,6 +91,8 @@ rustc --edition 2021 --test tools/test_root.rs -o /tmp/t && /tmp/t
 - 页表自举已上线（每进程独立页表仍属后续工作，非当前欠账）
 - 翻译器双后端：内核 tmpfs + 你的 fat12 真实磁盘（`d:` 前缀路由）
 - 父子退出语义已就位（SYS_WAIT 取退出码）
+- MFS ring3 服务已闭环（屏幕行 21 输出 OK；文件数据与超级块可在磁盘镜像验证）
+- 块设备区域固定为 LBA 20000 起、512 块（每块 8 扇区=4KB）
 
 ## 合流建议
 

@@ -84,7 +84,7 @@ void* malloc(unsigned int n)
     unsigned int* hdr;
     need = (n + 15U) & ~15U;
     hdr = (unsigned int*)sys_call(SYS_BRK, (__int64)(need + 16U), 0, 0, 0);
-    if (hdr == (unsigned int*)~0UL) return (void*)0;
+    if (hdr == (unsigned int*)(__int64)-1) return (void*)0;  /* 内核失败返回 u64 全 1 */
     hdr[0] = need;
     return (void*)(hdr + 4);           /* 16 字节头 */
 }
@@ -159,6 +159,19 @@ static void say(const char* s)
     sys_call(SYS_WRITE, 4L, (__int64)(unsigned long long)s, (__int64)n, 0);  /* fd 4 → 第 21 行 */
 }
 
+/* 调试: 标签 + 两位十六进制错误码, 单次写入避免覆盖 */
+static void say_code(const char* tag, int rc)
+{
+    char o[32];
+    unsigned int i = 0, v = (unsigned int)(-rc) & 0xFFU;
+    while (tag[i] && i < 24U) { o[i] = tag[i]; i++; }
+    o[i++] = ' ';
+    o[i++] = "0123456789ABCDEF"[(v >> 4) & 15U];
+    o[i++] = "0123456789ABCDEF"[v & 15U];
+    o[i] = 0;
+    sys_call(SYS_WRITE, 4L, (__int64)(unsigned long long)o, (__int64)i, 0);
+}
+
 /* ---- 入口：规范要求位于 .text 最前、结束调 SYS_EXIT ---- */
 void mfs_main(void)
 {
@@ -174,12 +187,22 @@ void mfs_main(void)
     bd.ctx = (void*)0;
 
     if (mfs_format_bd(&bd, FS_BLOCKS, 128U) != 0) { say("MFS FMT FAIL"); goto out; }
-    if (mfs_mount_bd(&bd, FS_BLOCKS) != 0)        { say("MFS MNT FAIL"); goto out; }
+    {
+        int mr = mfs_mount_bd(&bd, FS_BLOCKS);
+        if (mr != 0) { say_code("MFS MNT FAIL", mr); goto out; }
+    }
 
     fd = mfs_open("/f", MFS_O_CREAT | MFS_O_RDWR);
     if (fd < 0) { say("MFS OPEN FAIL"); goto out; }
     if (mfs_write(fd, data, 10) != 10) { say("MFS WR FAIL"); goto out; }
     mfs_close(fd);
+
+    /* 卸载提交 -> 重挂 -> 重读, 证明数据确实落在块设备上 */
+    if (mfs_umount() != 0) { say("MFS UMOUNT FAIL"); goto out; }
+    {
+        int mr2 = mfs_mount_bd(&bd, FS_BLOCKS);
+        if (mr2 != 0) { say_code("MFS REMOUNT FAIL", mr2); goto out; }
+    }
 
     fd = mfs_open("/f", MFS_O_RDONLY);
     if (fd < 0) { say("MFS REOPEN FAIL"); goto out; }

@@ -753,9 +753,10 @@ const SPAWN_VBASE: u64 = 0x0060_0000; // 6MB, 在帧分配器保留线以上
 const NW: usize = 12;
 static mut WINTAB: [usize; NW] = [usize::MAX; NW]; // 窗口 → 任务槽, MAX = 空闲
 
-// 用户态 bump 堆: 16MB 起 4MB 上限, SYS_BRK 按需切清零块
+// 用户态 bump 堆: 16MB 起, 到 32MB (MFS 的 DAT 表一次就要 ~4MB)
 static mut USER_BRK: u64 = 0x0100_0000;
-const USER_BRK_END: u64 = 0x0140_0000;
+const USER_BRK_END: u64 = 0x0200_0000;
+const USER_BRK_MAX: u64 = 0x0080_0000; // 单次调用上限 8MB
 
 /// 把 tmpfs 里的 ELF 镜像装载成 ring3 任务。arg 为启动参数 (≤64B)。
 /// 返回任务槽号, 失败 u64::MAX。
@@ -1057,15 +1058,11 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
         // 17/18 = BLKRD/BLKWR: rdi=令牌 rsi=lba rdx=扇区数 r8=缓冲 (MFS 等 ring3 文件系统用)
         if f.rax == 17 || f.rax == 18 {
             let op = f.rax;
-            let dbg = 0x3F_F008 as *mut u32;
             f.rax = if fb_cap_check(f.rdi as u32) {
-                core::ptr::write_volatile(dbg, 1);
                 let cnt = if f.rdx > 8 { 8 } else { f.rdx } as u16;
                 let r = if op == 17 { ata_drv_read(f.rsi, cnt, f.r8 as *mut u8) } else { ata_drv_write(f.rsi, cnt, f.r8 as *const u8) };
-                core::ptr::write_volatile(dbg, if r == 0 { 3 } else { 2 });
                 if r == 0 { 0 } else { u64::MAX }
             } else {
-                core::ptr::write_volatile(dbg, 4);
                 u64::MAX
             };
             return 0;
@@ -1173,9 +1170,9 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             f.rax = 0;
             return rust_schedule(frame as u64);
         }
-        // 15 = BRK: rsi = 请求数, 返回清零区指针 (bump 堆, 16MB 起恒等窗口)
+        // 15 = BRK: rdi = 请求字节数, 返回清零区指针 (bump 堆, 16MB 起恒等窗口)
         if f.rax == 15 {
-            let want = if f.rsi > 4096 { 4096 } else { f.rsi };
+            let want = if f.rdi > USER_BRK_MAX { USER_BRK_MAX } else { f.rdi };
             let want = (want + 15) & !15u64;
             let brk = core::ptr::addr_of_mut!(USER_BRK);
             if want == 0 || *brk + want > USER_BRK_END {
@@ -1190,7 +1187,11 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 p as *mut u8
             };
             core::ptr::write_bytes(kv, 0, want as usize);
-            patch_user_region(p);
+            let mut a = p & !0x1F_FFFFu64;
+            while a < p + want {
+                patch_user_region(a);
+                a += 0x20_0000;
+            }
             *brk += want;
             f.rax = p;
             return 0;
@@ -1411,7 +1412,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
 
         let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
         (*s).adopt_current(); // 现在跑着的 kernel_main/shell 是任务 0
-        // spawn_mfs_app(); // 暂不启用: 依赖 ATA 驱动修复
+        spawn_mfs_app(); // ring3 MFS 服务
         let sa = core::ptr::addr_of_mut!(STACK_A) as u64 + 16384;
         let sb = core::ptr::addr_of_mut!(STACK_B) as u64 + 16384;
         let a = (*s).spawn(thread_alpha as u64, sa);
