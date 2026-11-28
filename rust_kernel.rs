@@ -764,9 +764,27 @@ const USER_BRK_END: u64 = 0x0140_0000;
 // → 代码运行地址 0x401000; mfs_main 经 /ORDER 排在 .text 最前, 故入口即 0x401000。
 // 令牌页 0x3FF000 (应用按固定绝对地址取能力令牌); 栈用内核静态区 (已验证可用的方式)。
 const MFS_IMG_BASE: u64 = 0x400_000; // 链接镜像基址 (PE ImageBase)
-const MFS_CODE: u64 = 0x0200_0000;    // 实际装载地址: 6-40MB 保留恒等窗口内
+const MFS_CODE: u64 = 0x40_1000;      // 装载到链接时的 .text 地址 (ImageBase+0x1000)
 const MFS_TOKEN: u64 = 0x3F_F000;
 static mut MFS_STACK: [u8; 16384] = [0; 16384];
+
+// 诊断: 用与 MFS 相同的装载路径跑纯汇编探针 (fd4 → 行 21)
+#[allow(dead_code)]
+unsafe fn spawn_probe_app() -> u64 {
+    let blob: &[u8] = include_bytes!("uapp/probe.bin");
+    patch_user_region(MFS_CODE);
+    core::ptr::copy_nonoverlapping(blob.as_ptr(), MFS_CODE as *mut u8, blob.len());
+    let stk = core::ptr::addr_of_mut!(MFS_STACK) as u64 + 16384;
+    patch_user_region(stk - 8);
+    let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+    match (*s).spawn_user(MFS_CODE, stk) {
+        Some(i) => {
+            (*s).set_irq_top(i as usize, irq_top_for(i as usize));
+            i as u64
+        }
+        None => u64::MAX,
+    }
+}
 
 unsafe fn spawn_mfs_app() -> u64 {
     let blob: &[u8] = include_bytes!("mfs/mfs.bin");
