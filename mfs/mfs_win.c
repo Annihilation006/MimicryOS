@@ -1,7 +1,7 @@
 /* mfs_win.c — MFS 的 ring3 端口层与入口（规范 5.1/5.2/5.3 形态）
  *
  * 合规要点：
- *   - MSVC C89（/Za）：只用 /* */ 注释，声明置于块首，无 VLA、无 __attribute__
+ *   - MSVC C89（/Za）：只用块注释，声明置于块首，无 VLA、无 __attribute__
  *   - 系统调用走附录 A 的字节数组桩（/Za 下禁用内联汇编）
  *   - 不依赖 .bss/.data：分配一律经 SYS_BRK（内核 bump 分配器，返回清零区）
  *   - 入口 mfs_main，结束时 SYS_EXIT(60)，不得 return
