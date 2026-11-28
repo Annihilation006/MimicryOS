@@ -72,23 +72,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y nasm clang binutils make git
+        run: sudo apt-get update && sudo apt-get install -y nasm clang binutils make git qemu-system-x86 python3
       - uses: dtolnay/rust-toolchain@stable
       - name: Add bare-metal target
         run: rustup target add x86_64-unknown-none
-      - name: Build kernel
-        run: make kernel.elf
       - name: Build mkbootimg
         run: |
           git clone --depth 1 https://gitlab.com/bztsrc/bootboot.git /tmp/bootboot
           make -C /tmp/bootboot/mkbootimg
-      - name: Pack bootable image
+      - name: Build, boot and smoke-test image
+        run: MKBOOTIMG=/tmp/bootboot/mkbootimg/mkbootimg bash tools/ci.sh
+      - name: Collect bootable image
         run: |
-          mkdir -p boot/sys
-          cp kernel.elf boot/kernel.elf
-          printf 'kernel=kernel.elf\n' > boot/sys/config
-          /tmp/bootboot/mkbootimg/mkbootimg iso_build/myos.json iso_build/myos.img
-          mv iso_build/myos.img iso_build/mimicryos.img
+          cp iso_build/myos.img iso_build/mimicryos.img
           ls -l iso_build/mimicryos.img
       - uses: actions/upload-artifact@v4
         with:
