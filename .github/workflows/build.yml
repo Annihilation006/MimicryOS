@@ -50,7 +50,7 @@ jobs:
       - name: Link fixed base
         working-directory: mfs
         shell: cmd
-        run: link /nologo /FIXED /BASE:0x400000 /ENTRY:mfs_main /SUBSYSTEM:NATIVE /NODEFAULTLIB /OUT:mfs.exe mfs_win.obj mfs_base.obj mfs_tree.obj mfs_ops.obj mfs_log.obj mfs_compact.obj mfs_mkmfs.obj
+        run: link /nologo /FIXED /BASE:0x400000 /ENTRY:mfs_main /SUBSYSTEM:NATIVE /NODEFAULTLIB /MERGE:.rdata=.text /OUT:mfs.exe mfs_win.obj mfs_base.obj mfs_tree.obj mfs_ops.obj mfs_log.obj mfs_compact.obj mfs_mkmfs.obj
       - name: Extract text section
         working-directory: mfs
         shell: cmd
