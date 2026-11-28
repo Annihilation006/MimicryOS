@@ -759,6 +759,55 @@ const USER_BRK_END: u64 = 0x0140_0000;
 
 /// 把 tmpfs 里的 ELF 镜像装载成 ring3 任务。arg 为启动参数 (≤64B)。
 /// 返回任务槽号, 失败 u64::MAX。
+// ---- MFS ring3 服务装载 (规范 5.2) ----
+// mfs.bin = PE 的 .text(+合并的 .rdata) 平坦镜像, 链接基址 0x400000、.text RVA 0x1000
+// → 代码运行地址 0x401000; mfs_main 经 /ORDER 排在 .text 最前, 故入口即 0x401000。
+// 令牌页 0x3FF000 (应用按固定绝对地址取能力令牌); 栈用内核静态区 (已验证可用的方式)。
+const MFS_IMG_BASE: u64 = 0x400_000; // 链接镜像基址 (PE ImageBase)
+const MFS_CODE: u64 = 0x0200_0000;    // 实际装载地址: 6-40MB 保留恒等窗口内
+const MFS_TOKEN: u64 = 0x3F_F000;
+static mut MFS_STACK: [u8; 16384] = [0; 16384];
+
+unsafe fn spawn_mfs_app() -> u64 {
+    let blob: &[u8] = include_bytes!("mfs/mfs.bin");
+    // layout.bin: entry_va, data_va, data_size (零初始化区, 由内核清零)
+    let lay: &[u8] = include_bytes!("mfs/layout.bin");
+    if lay.len() < 24 {
+        return u64::MAX;
+    }
+    let rd = |i: usize| -> u64 {
+        let p = lay.as_ptr().add(i * 8);
+        let mut v = 0u64;
+        let mut k = 0usize;
+        while k < 8 {
+            v |= (*p.add(k) as u64) << (k * 8);
+            k += 1;
+        }
+        v
+    };
+    let entry = MFS_CODE + rd(0) - MFS_IMG_BASE - 0x1000;
+    let data_va = rd(1);
+    let data_len = rd(2) as usize;
+    // 0x400000-0x5FFFFF 与 0x200000-0x3FFFFF 各一个 2MB 叶: 代码/数据 与 令牌页
+    patch_user_region(MFS_CODE);
+    patch_user_region(MFS_TOKEN);
+    core::ptr::write_volatile(MFS_TOKEN as *mut u32, PAYLOAD4_TOKEN);
+    core::ptr::copy_nonoverlapping(blob.as_ptr(), MFS_CODE as *mut u8, blob.len());
+    if data_va != 0 && data_len > 0 {
+        core::ptr::write_bytes(data_va as *mut u8, 0, data_len);
+    }
+    let stk = core::ptr::addr_of_mut!(MFS_STACK) as u64 + 16384;
+    patch_user_region(stk - 8);
+    let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+    match (*s).spawn_user(entry, stk) {
+        Some(i) => {
+            (*s).set_irq_top(i as usize, irq_top_for(i as usize));
+            i as u64
+        }
+        None => u64::MAX,
+    }
+}
+
 unsafe fn spawn_elf_image(bin: &[u8], arg: &[u8], parent: usize) -> u64 {
     let dbg = core::ptr::addr_of_mut!(SPAWN_DBG);
     *dbg = 0;
@@ -1323,6 +1372,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
 
         let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
         (*s).adopt_current(); // 现在跑着的 kernel_main/shell 是任务 0
+        // MFS ring3 服务: 按规范装载本机 MSVC 构建的 mfs.bin
         let sa = core::ptr::addr_of_mut!(STACK_A) as u64 + 16384;
         let sb = core::ptr::addr_of_mut!(STACK_B) as u64 + 16384;
         let a = (*s).spawn(thread_alpha as u64, sa);
