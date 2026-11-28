@@ -56,7 +56,7 @@ jobs:
         shell: cmd
         run: |
           set PATH=%ProgramFiles%\LLVM\bin;%PATH%
-          llvm-objcopy --strip-all -O binary --only-section=.text mfs.exe mfs.bin
+          python extract_text.py mfs.exe mfs.bin
       - name: Show size
         working-directory: mfs
         shell: cmd
