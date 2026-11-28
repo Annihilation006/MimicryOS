@@ -1170,9 +1170,11 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             f.rax = 0;
             return rust_schedule(frame as u64);
         }
-        // 15 = BRK: rdi = 请求字节数, 返回清零区指针 (bump 堆, 16MB 起恒等窗口)
+        // 15 = BRK: rsi = 请求字节数 (rdi=能力令牌的既有约定);
+        // MFS 的 Linux 风格桩把首参放 rdi 且 rsi=0, 两者兼容
         if f.rax == 15 {
-            let want = if f.rdi > USER_BRK_MAX { USER_BRK_MAX } else { f.rdi };
+            let req = if f.rsi != 0 { f.rsi } else { f.rdi };
+            let want = if req > USER_BRK_MAX { USER_BRK_MAX } else { req };
             let want = (want + 15) & !15u64;
             let brk = core::ptr::addr_of_mut!(USER_BRK);
             if want == 0 || *brk + want > USER_BRK_END {
