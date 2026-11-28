@@ -12,5 +12,4 @@ mkmfs
 hello
 *.obj
 mfs.exe
-layout.bin
 mfs.map
