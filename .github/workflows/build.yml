@@ -44,7 +44,7 @@ jobs:
       - name: Compile with MSVC C89
         working-directory: mfs
         shell: cmd
-        run: cl /c /nologo /Za /kernel /GS- /Gs9999999 /Zl /O1 /Gy mfs_win.c mfs_base.c mfs_tree.c mfs_ops.c mfs_log.c mfs_compact.c mfs_mkmfs.c
+        run: cl /c /nologo /utf-8 /Za /kernel /GS- /Gs9999999 /Zl /O1 /Gy mfs_win.c mfs_base.c mfs_tree.c mfs_ops.c mfs_log.c mfs_compact.c mfs_mkmfs.c
       - name: Link fixed base
         working-directory: mfs
         shell: cmd
