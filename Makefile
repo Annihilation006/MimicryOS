@@ -32,9 +32,24 @@ ASM = nasm
 ASMFLAGS = -f elf64
 OBJCOPY = objcopy
 
-OBJS = kernel.o filesystem.mod.o mouse.mod.o desktop.mod.o png.mod.o font.o
+OBJS = kernel.o filesystem.mod.o mouse.mod.o desktop.mod.o png.mod.o font.o cpu.o idt.o interrupt.o pic.o console.o isr.o usermode.o vmo.o kbdrv.o capacct.o sysinfo.o spinlock.o ata.o
 
 all: kernel.elf
+
+# ── test 分支新增：Rust(no_std) 对象 ─────────────────────────────
+# 检测到 rustc 时编入 rust_kernel.o（no_std，与 C/asm 同链一个 ELF）；
+# 未安装则打印提示并跳过，保证在只有 C 工具链的机器上仍可完整构建。
+# 注意：本块必须位于 all: 之后，避免 rust_kernel.o 规则抢占默认目标。
+RUSTC ?= rustc
+RUST_OK := $(shell command -v rustc >/dev/null 2>&1 && echo yes)
+ifeq ($(RUST_OK),yes)
+OBJS += rust_kernel.o
+rust_kernel.o: rust_kernel.rs frame.rs kmem.rs vma.rs pagetable.rs vmboot.rs aspace.rs capability.rs ipc.rs task.rs syscall.rs userland.rs userland2.rs userland3.rs userland4.rs userland5.rs tmpfs.rs elf.rs translator.rs elfprog.rs uapp/hello.bin uapp/argv.bin
+	$(RUSTC) --crate-type lib --target x86_64-unknown-none --edition 2021 \
+	    -C opt-level=2 --emit=obj -o $@ $<
+else
+$(info [test] 未检测到 rustc，跳过 Rust 对象（安装 rustup 后自动启用）)
+endif
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -49,6 +64,21 @@ png.mod.o: png.mod.c stb_image.h
 font.o: font.psf
 	$(OBJCOPY) -I binary -O elf64-x86-64 -B i386:x86-64 font.psf font.o
 
+# test 分支新增：x86_64 汇编 CPU 原语（端口IO/控制寄存器/CPUID/RDTSC/MSR）
+cpu.o: cpu.asm
+	$(ASM) $(ASMFLAGS) cpu.asm -o cpu.o
+
+# test 分支新增：中断桩（48 个 isr/irq + idt_load）
+isr.o: isr.asm
+	$(ASM) $(ASMFLAGS) isr.asm -o isr.o
+
+# test 分支新增：Ring3 用户态全家桶（纯汇编）+ VMO 共享内存（纯汇编）
+usermode.o: usermode.asm
+	$(ASM) $(ASMFLAGS) usermode.asm -o usermode.o
+
+vmo.o: vmo.asm
+	$(ASM) $(ASMFLAGS) vmo.asm -o vmo.o
+
 kernel.elf: $(OBJS) linker.ld
 	$(LD) -m elf_x86_64 -T linker.ld --no-pie -o kernel.elf $(OBJS)
 
@@ -56,3 +86,26 @@ clean:
 	rm -f *.o *.elf font.o
 
 .PHONY: all clean
+
+kbdrv.o: kbdrv.asm
+	$(ASM) $(ASMFLAGS) kbdrv.asm -o kbdrv.o
+
+capacct.o: capacct.c capacct.h
+	$(CC) $(CFLAGS) -c capacct.c -o capacct.o
+
+sysinfo.o: sysinfo.asm
+	$(ASM) $(ASMFLAGS) sysinfo.asm -o sysinfo.o
+
+spinlock.o: spinlock.asm
+	$(ASM) $(ASMFLAGS) spinlock.asm -o spinlock.o
+
+# AT&T 语法 (GAS): 走 CC 驱动编译, 与 C 同一工具链
+ata.o: ata.S
+	$(CC) $(CFLAGS) -c ata.S -o ata.o
+
+# ── test 分支新增：ring3 用户程序 (NASM -f bin 裸二进制, 经 include_bytes 进内核) ──
+uapp/hello.bin: uapp/hello.asm
+	$(ASM) -f bin $< -o $@
+
+uapp/argv.bin: uapp/argv.asm
+	$(ASM) -f bin $< -o $@

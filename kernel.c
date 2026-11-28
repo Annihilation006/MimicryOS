@@ -19,6 +19,21 @@ typedef short int16_t;
 
 #include "bootboot.h"
 
+extern void kbdrv_init(void);        /* [test] 装 33 号门 + 放行 IRQ1 */
+extern char kbdrv_getc(void);   /* [test] IRQ1 汇编键盘驱动: 阻塞取字符 */
+extern int rust_vm_bootstrap(unsigned long long max_phys); /* [test] 页表自举: 抄高半区+铺直映射+切 CR3 */
+extern void ata_drv_init(void); /* [test] 纯汇编 ATA 驱动: 识别+LBA48 探测 */
+extern int ata_drv_read(unsigned long long lba, unsigned short count, void *buf);
+extern int ata_drv_write(unsigned long long lba, unsigned short count, void *buf);
+/* [test] run 命令: tmpfs ELF → 新任务 */
+extern unsigned long long rust_spawn_file(unsigned char *name, unsigned char *arg, unsigned long long arglen); /* [test] run 命令 */
+extern void asm_sysinfo_collect(unsigned char *out);   /* [test] 纯汇编 CPU 信息收集 */
+extern unsigned int asm_spin_trylock(unsigned long long *lock); /* [test] 纯汇编原子锁 */
+extern void asm_spin_unlock(unsigned long long *lock);
+#include "idt.h"
+#include "pic.h"
+#include "console.h"
+
 #define NULL ((void*)0)
 void fb_print(const char* str);
 void fb_putchar(int cx, int cy, char c, uint32_t color);
@@ -487,23 +502,13 @@ static void ata_select(unsigned int lba) {
 }
 
 void ata_write(unsigned int lba, void* buffer) {
-    if (!ata_wait_not_busy()) { fb_print("ATA busy\n"); return; }
-    ata_select(lba);
-    outb(0x1F7, 0x30);                   /* 写扇区命令 */
-    if (!ata_wait_drq()) { fb_print("ATA write fail\n"); return; }
-    for (int i = 0; i < 256; i++) {
-        outw(0x1F0, ((unsigned short*)buffer)[i]);
-    }
+    /* [test] 签名保持不变, 体内改走纯汇编 LBA48 驱动 (含 cache flush) */
+    ata_drv_write((unsigned long long)lba, 1, buffer);
 }
 
 void ata_read(unsigned int lba, void* buffer) {
-    if (!ata_wait_not_busy()) { fb_print("ATA busy\n"); return; }
-    ata_select(lba);
-    outb(0x1F7, 0x20);                   /* 读扇区命令 */
-    if (!ata_wait_drq()) { fb_print("ATA read fail\n"); return; }
-    for (int i = 0; i < 256; i++) {
-        ((unsigned short*)buffer)[i] = inw(0x1F0);
-    }
+    /* [test] 签名保持不变 (原作者接口), 体内改走纯汇编 LBA48 驱动 ata.S */
+    ata_drv_read((unsigned long long)lba, 1, buffer);
 }
 void outw(uint16_t port, uint16_t val) {
     __asm__ volatile("outw %0, %1" : : "a"(val), "d"(port));
@@ -634,7 +639,7 @@ char keyboard_read(void) {
  * touch/write/size/rm/type/reboot/shutdown。 */
 void shell(void) {
     cursor_x = 0;
-    cursor_y = 3;
+    /* [test] 原来写死 cursor_y=3, 横幅多打几行就叠字, 改成跟光标走 */
     user_prompt();
 
     char cmd[256];
@@ -648,7 +653,7 @@ void shell(void) {
             fb_putpixel(cursor_x * 9 + i, cursor_y * 17 + 16, 0xFFFFFF);
         }
         
-        char c = keyboard_read();
+        char c = kbdrv_getc(); /* [test] IRQ1 汇编驱动统一供键, 阻塞语义同前 */
         
         for (int i = 0; i < 8; i++) {
             fb_putpixel(cursor_x * 9 + i, cursor_y * 17 + 15, 0x000000);
@@ -673,7 +678,7 @@ void shell(void) {
                 fb_print("Commands: clear about modules memory scan sysinfo\n");
                 fb_print("  ls desktop mkfile format cat del dir disk\n");
                 fb_print("  date echo whoami touch write size rm type\n");
-                fb_print("  reboot shutdown\n");
+                fb_print("  reboot shutdown run <file>\n");
                 user_prompt();
             } else if (cmd[0] == 'c' && cmd[1] == 'l' && cmd[2] == 'e' && cmd[3] == 'a' && cmd[4] == 'r' && cmd[5] == '\0') {
                 fb_fill(0x000000);
@@ -703,7 +708,7 @@ void shell(void) {
                 user_prompt();
             } else if (cmd[0] == 'd' && cmd[1] == 'e' && cmd[2] == 's' && cmd[3] == 'k' && cmd[4] == 't' && cmd[5] == 'o' && cmd[6] == 'p' && cmd[7] == '\0') {
                 desktop_draw();
-                keyboard_read();
+                kbdrv_getc();
                 fb_fill(0x000000);
                 cursor_x = 0;
                 cursor_y = 0;
@@ -777,6 +782,24 @@ void shell(void) {
                 outw(0x5301, 0x0000);
                 outw(0x530E, 0x0000);
                 outw(0x5307, 0x0001);
+            } else if (cmd[0] == 'r' && cmd[1] == 'u' && cmd[2] == 'n' && cmd[3] == ' ' && cmd[4]) {
+                /* [test] run <file> [arg]: 把 tmpfs 里的 ELF 文件装载为新任务,
+                 * 第二个词作为参数压到新进程的栈上 */
+                unsigned char *argp = (unsigned char*)"";
+                {
+                    int fi = 4;
+                    while (cmd[fi] && cmd[fi] != ' ') fi++;
+                    if (cmd[fi] == ' ') { cmd[fi] = '\0'; argp = (unsigned char*)&cmd[fi + 1]; }
+                }
+                unsigned long long slot = rust_spawn_file(&cmd[4], argp, 64);
+                if (slot == 0xFFFFFFFFFFFFFFFFULL) {
+                    fb_print("[run] failed\n");
+                } else {
+                    fb_print("[run] slot=");
+                    print_int((int)slot);
+                    fb_print("\n");
+                }
+                user_prompt();
             } else {
                 fb_print("Unknown command: ");
                 fb_print(cmd);
@@ -840,21 +863,97 @@ void boot_animation(void) {
 
 /* 内核主流程：初始化堆 → 注册模块 → 开机动画 → 进入 Shell。
  * desktop 模块暂未接线（render 函数未实现），故此处注释掉注册。 */
+
+/* [test] PIT 100Hz 的 tick 计数, 中断上线的活体证据:
+ * 右上角三位数计数器每 32 tick 刷一次, 跳动 = IRQ0 活着 */
+static volatile unsigned int pit_ticks = 0;
+extern unsigned long long rust_schedule(unsigned long long frame);
+extern unsigned int rust_thread_counts(unsigned int which);
+extern void rust_tasks_init(void);
+extern void rust_tick_hook(void); /* [test] 每 tick: 定时睡眠到点唤醒 */
+static unsigned long long pit_tick(interrupt_frame_t* f) {
+    pit_ticks++;
+    rust_tick_hook();
+    unsigned int t = pit_ticks;
+    int cols = (int)(bootboot.fb_width / 9);
+    if ((t & 31) == 0) {
+        for (int x = 0; x < 27; x++)
+            for (int y = 0; y < 16; y++)
+                fb_putpixel((cols - 3) * 9 + x, y, 0x000000);
+        fb_putchar(cols - 3, 0, '0' + (t / 100) % 10, 0x00FF00);
+        fb_putchar(cols - 2, 0, '0' + (t / 10) % 10, 0x00FF00);
+        fb_putchar(cols - 1, 0, '0' + t % 10, 0x00FF00);
+        /* [test] 两个 Rust 线程的计数, 由 tick 上下文单点渲染 */
+        for (int r = 0; r < 2; r++) {
+            unsigned int v = rust_thread_counts(r);
+            unsigned int color = (r == 0) ? 0x00FF00 : 0x00FFFF;
+            for (int x = 0; x < 27; x++)
+                for (int y = 0; y < 16; y++)
+                    fb_putpixel(3 * 9 + x, (6 + r) * 17 + y, 0x000000);
+            fb_putchar(3, 6 + r, '0' + v / 100 % 10, color);
+            fb_putchar(4, 6 + r, '0' + v / 10 % 10, color);
+            fb_putchar(5, 6 + r, '0' + v % 10, color);
+        }
+    }
+    return rust_schedule((unsigned long long)f);
+}
+
 void kernel_main(void) {
     fb = bootboot.fb_ptr;
     fb_fill(0x000000);
-    
+
     memory_init();
     module_register(&filesystem_module);
     module_register(&mouse_module);
     // module_register(&desktop_module);
     module_register(&png_module);
     module_register(&user_module);
-    
+
     boot_animation();
+
+    /* [test] 中断上线: IDT + PIC 重映射 + PIT 定时器
+     * 开机动画期间 cli 着, 这里装好再 sti */
+    idt_init();
+    pic_remap();
+    ata_drv_init();             /* [test] 纯汇编 ATA 驱动上线 (识别+LBA48) */
+    extern void usermode_init(void);
+    usermode_init();            /* [test] GDT/TSS/int0x80 全 asm */
+    rust_vm_bootstrap(0x40000000ULL); /* [test] 页表自举上线 (帧别名已修) */
+    kbdrv_init();                        /* [test] IRQ1 汇编键盘驱动上线 */
+    register_interrupt_handler(32, pit_tick);
+    pic_clear_mask(0);          /* IRQ0 计时器 */
+    outb(0x43, 0x36);           /* 通道0 方波 */
+    outb(0x40, 11932 & 0xFF);   /* 1193182Hz / 100Hz */
+    outb(0x40, 11932 >> 8);
+    rust_tasks_init();          /* [test] 两个 Rust 内核线程进就绪队列 */
+    enable_interrupts();
+
+    /* [test] 纯汇编自证: sysinfo.asm 收集 CPU 信息上屏, spinlock.asm 原语自检 */
+    {
+        static unsigned char sinfo[96];
+        static char ven[13];
+        static volatile unsigned long long lck;
+        int si;
+        asm_sysinfo_collect(sinfo);
+        for (si = 0; si < 12; si++) ven[si] = ((char *)sinfo)[si];
+        ven[12] = '\0';
+        fb_print("CPU: ");
+        fb_print(ven);
+        fb_print("\n");
+        fb_print((char *)(sinfo + 0x0C)); /* 型号串自带 NUL 结尾 */
+        fb_print("\n");
+        if (asm_spin_trylock(&lck) && !asm_spin_trylock(&lck)) {
+            asm_spin_unlock(&lck);
+            fb_print(asm_spin_trylock(&lck) ? "spinlock OK\n" : "spinlock BAD\n");
+        } else {
+            fb_print("spinlock BAD\n");
+        }
+        asm_spin_unlock(&lck);
+    }
+
     fb_print("MimicryOS Shell\n");
     fb_print("Type help for commands\n");
-    
+
     shell();
 }
 
