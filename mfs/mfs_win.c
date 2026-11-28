@@ -28,7 +28,7 @@ __declspec(allocate(".text")) static const unsigned char sys_call_code[] = {
     0x5E, 0x5F,                     /* pop rsi; pop rdi */
     0xC3                            /* ret */
 };
-typedef long (*sys_call_fn)(long, long, long, long, long);
+typedef __int64 (*sys_call_fn)(__int64, __int64, __int64, __int64, __int64);
 #define sys_call ((sys_call_fn)sys_call_code)
 
 #define SYS_WRITE   1
@@ -83,7 +83,7 @@ void* malloc(unsigned int n)
     unsigned int need;
     unsigned int* hdr;
     need = (n + 15U) & ~15U;
-    hdr = (unsigned int*)sys_call(SYS_BRK, (long)(need + 16U), 0, 0, 0);
+    hdr = (unsigned int*)sys_call(SYS_BRK, (__int64)(need + 16U), 0, 0, 0);
     if (hdr == (unsigned int*)~0UL) return (void*)0;
     hdr[0] = need;
     return (void*)(hdr + 4);           /* 16 字节头 */
@@ -137,8 +137,8 @@ static int bd_read(void* ctx, unsigned int blk, void* buf)
     long r;
     (void)ctx;
     if (blk >= FS_BLOCKS) return -1;
-    r = sys_call(SYS_BLKRD, (long)(*(volatile unsigned int*)TOKEN_ADDR),
-                 (long)(LBA_BASE + (unsigned long)blk * 8UL), 8L, (long)(unsigned long)buf);
+    r = sys_call(SYS_BLKRD, (__int64)(*(volatile unsigned int*)TOKEN_ADDR),
+                 (__int64)(LBA_BASE + (unsigned long)blk * 8UL), 8L, (__int64)(unsigned long long)buf);
     return (r == 0) ? 0 : -1;
 }
 static int bd_write(void* ctx, unsigned int blk, const void* buf)
@@ -146,8 +146,8 @@ static int bd_write(void* ctx, unsigned int blk, const void* buf)
     long r;
     (void)ctx;
     if (blk >= FS_BLOCKS) return -1;
-    r = sys_call(SYS_BLKWR, (long)(*(volatile unsigned int*)TOKEN_ADDR),
-                 (long)(LBA_BASE + (unsigned long)blk * 8UL), 8L, (long)(unsigned long)buf);
+    r = sys_call(SYS_BLKWR, (__int64)(*(volatile unsigned int*)TOKEN_ADDR),
+                 (__int64)(LBA_BASE + (unsigned long)blk * 8UL), 8L, (__int64)(unsigned long long)buf);
     return (r == 0) ? 0 : -1;
 }
 static int bd_flush(void* ctx) { (void)ctx; return 0; }
@@ -156,7 +156,7 @@ static void say(const char* s)
 {
     unsigned int n = strlen(s);
     if (n > 64U) n = 64U;
-    sys_call(SYS_WRITE, 4L, (long)(unsigned long)s, (long)n, 0L);  /* fd 4 → 第 21 行 */
+    sys_call(SYS_WRITE, 4L, (__int64)(unsigned long long)s, (__int64)n, 0);  /* fd 4 → 第 21 行 */
 }
 
 /* ---- 入口：规范要求位于 .text 最前、结束调 SYS_EXIT ---- */
@@ -190,6 +190,6 @@ void mfs_main(void)
     say("MFS RING3 OK");
 
 out:
-    sys_call(SYS_EXIT, 0L, 0L, 0L, 0L);
+    sys_call(SYS_EXIT, 0, 0, 0, 0);
     for (;;) { }
 }

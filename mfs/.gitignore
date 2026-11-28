@@ -10,3 +10,6 @@ test_corrupt
 test_ipc
 mkmfs
 hello
+*.obj
+mfs.exe
+mfs.bin
