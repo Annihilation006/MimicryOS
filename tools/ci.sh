@@ -86,6 +86,25 @@ sys.exit(0 if n > 450 else 1)
 PYEOF
 fi
 
+if [ "$FAIL" -eq 0 ]; then
+    echo "-- [extra] MFS Ring3 闭环检查 (行21) --"
+    python3 - "$SHOT" <<'PYEOF' || FAIL=1
+import sys
+d = open(sys.argv[1], 'rb').read()
+p = d.split(b'\n', 3)
+w, h = map(int, p[1].split())
+raw = p[3]
+n = 0
+for y in range(359, 368):
+    for x in range(0, 300):
+        i = (y * w + x) * 3
+        if raw[i] + raw[i+1] + raw[i+2] > 180:
+            n += 1
+print('MFS 行21 亮像素:', n)
+sys.exit(0 if n > 150 else 1)
+PYEOF
+fi
+
 rm -rf boot
 echo
 if [ "$FAIL" -eq 0 ]; then
