@@ -80,7 +80,7 @@ jobs:
         run: make kernel.elf
       - name: Build mkbootimg
         run: |
-          git clone --depth 1 https://github.com/bztsrc/bootboot.git /tmp/bootboot
+          git clone --depth 1 https://gitlab.com/bztsrc/bootboot.git /tmp/bootboot
           make -C /tmp/bootboot/mkbootimg
       - name: Pack bootable image
         run: |
