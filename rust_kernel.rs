@@ -764,7 +764,7 @@ const USER_BRK_END: u64 = 0x0140_0000;
 // → 代码运行地址 0x401000; mfs_main 经 /ORDER 排在 .text 最前, 故入口即 0x401000。
 // 令牌页 0x3FF000 (应用按固定绝对地址取能力令牌); 栈用内核静态区 (已验证可用的方式)。
 const MFS_IMG_BASE: u64 = 0x400_000; // 链接镜像基址 (PE ImageBase)
-const MFS_CODE: u64 = 0x40_1000;      // 装载到链接时的 .text 地址 (ImageBase+0x1000)
+const MFS_CODE: u64 = 0x0200_0000;    // 装载地址 (6-40MB 保留恒等窗口内)
 const MFS_TOKEN: u64 = 0x3F_F000;
 static mut MFS_STACK: [u8; 16384] = [0; 16384];
 
@@ -774,7 +774,8 @@ unsafe fn spawn_probe_app() -> u64 {
     let blob: &[u8] = include_bytes!("uapp/probe.bin");
     patch_user_region(MFS_CODE);
     core::ptr::copy_nonoverlapping(blob.as_ptr(), MFS_CODE as *mut u8, blob.len());
-    let stk = core::ptr::addr_of_mut!(MFS_STACK) as u64 + 16384;
+    // 栈放在镜像区内部 (0x2000000+0x40000), 与窗口路径同理, 避开内核 .bss 静态栈
+    let stk = MFS_CODE + 0x4_0000;
     patch_user_region(stk - 8);
     let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
     match (*s).spawn_user(MFS_CODE, stk) {
@@ -787,8 +788,9 @@ unsafe fn spawn_probe_app() -> u64 {
 }
 
 unsafe fn spawn_mfs_app() -> u64 {
+    // 与链接地址严格一致: 代码 0x401000(ImageBase+.text RVA), 数据 0x407000,
+    // 栈 0x410000 —— 三者同属 0x400000-0x5FFFFF 的 2MB 叶, 一次放行即可
     let blob: &[u8] = include_bytes!("mfs/mfs.bin");
-    // layout.bin: entry_va, data_va, data_size (零初始化区, 由内核清零)
     let lay: &[u8] = include_bytes!("mfs/layout.bin");
     if lay.len() < 24 {
         return u64::MAX;
@@ -803,18 +805,20 @@ unsafe fn spawn_mfs_app() -> u64 {
         }
         v
     };
-    let entry = MFS_CODE + rd(0) - MFS_IMG_BASE - 0x1000;
+    let entry = rd(0);
     let data_va = rd(1);
     let data_len = rd(2) as usize;
-    // 0x400000-0x5FFFFF 与 0x200000-0x3FFFFF 各一个 2MB 叶: 代码/数据 与 令牌页
-    patch_user_region(MFS_CODE);
-    patch_user_region(MFS_TOKEN);
-    core::ptr::write_volatile(MFS_TOKEN as *mut u32, PAYLOAD4_TOKEN);
-    core::ptr::copy_nonoverlapping(blob.as_ptr(), MFS_CODE as *mut u8, blob.len());
+
+    patch_user_region(0x40_1000); // 覆盖 0x400000-0x5FFFFF
+    core::ptr::copy_nonoverlapping(blob.as_ptr(), 0x40_1000 as *mut u8, blob.len());
     if data_va != 0 && data_len > 0 {
         core::ptr::write_bytes(data_va as *mut u8, 0, data_len);
     }
-    let stk = core::ptr::addr_of_mut!(MFS_STACK) as u64 + 16384;
+    patch_user_region(MFS_TOKEN);
+    core::ptr::write_volatile(MFS_TOKEN as *mut u32, PAYLOAD4_TOKEN);
+
+    // 栈离 .data 尾部 (0x40BFE0) 留足 ~460KB 余量, 避免下溢踩数据区
+    let stk = 0x48_0000u64;
     patch_user_region(stk - 8);
     let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
     match (*s).spawn_user(entry, stk) {
@@ -844,10 +848,13 @@ unsafe fn spawn_elf_image(bin: &[u8], arg: &[u8], parent: usize) -> u64 {
         *dbg = 9; // 窗口耗尽
         return u64::MAX;
     }
-    let base = SPAWN_VBASE + (w as u64) * 0x2000;
-    // 两页放行为用户可写可执行
-    patch_user_region(base);
-    patch_user_region(base + 0x1000);
+    // 窗口 12 页 (48KB): 代码/数据 + 末页栈, 可容纳 22.5KB 镜像与其 20KB .data
+    let base = SPAWN_VBASE + (w as u64) * 0x1_2000;
+    let mut pg = 0u64;
+    while pg < 12 {
+        patch_user_region(base + pg * 0x1000);
+        pg += 1;
+    }
     *dbg = 0x11; // 探针: 页放行完成
     // 段按差值平移: 镜像里的 p_vaddr 与运行基址可以不同 (代码 RIP 相对寻址)
     // 直映射没铺之前走恒等 (低 RAM phys==virt), 铺了之后走直映射窗口
@@ -877,7 +884,7 @@ unsafe fn spawn_elf_image(bin: &[u8], arg: &[u8], parent: usize) -> u64 {
             return Err(crate::elf::ElfError::TruncatedProgramHeader);
         }
         let off = (va - img_vaddr) as usize;
-        if off + bytes.len() > 4096 {
+        if off + bytes.len() > 0x11000 {
             return Err(crate::elf::ElfError::TruncatedProgramHeader);
         }
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), seg_virt.add(off), bytes.len());
@@ -908,7 +915,7 @@ unsafe fn spawn_elf_image(bin: &[u8], arg: &[u8], parent: usize) -> u64 {
     *dbg = 0x23; // 探针: 参数块完成, 进 spawn_user 前
     let entry = entry0 - img_vaddr + base;
     let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
-    match (*s).spawn_user(entry, base + 0x2000) {
+    match (*s).spawn_user(entry, base + 0x1_2000) {
         Some(i) => {
             // late spawn 补配独立中断栈, 槽位固定映射不会与 init 任务相撞
             (*s).set_irq_top(i as usize, irq_top_for(i as usize));
@@ -1050,11 +1057,17 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
         // 17/18 = BLKRD/BLKWR: rdi=令牌 rsi=lba rdx=扇区数 r8=缓冲 (MFS 等 ring3 文件系统用)
         if f.rax == 17 || f.rax == 18 {
             let op = f.rax;
+            let dbg = 0x3F_F008 as *mut u32;
             f.rax = if fb_cap_check(f.rdi as u32) {
+                core::ptr::write_volatile(dbg, 1);
                 let cnt = if f.rdx > 8 { 8 } else { f.rdx } as u16;
                 let r = if op == 17 { ata_drv_read(f.rsi, cnt, f.r8 as *mut u8) } else { ata_drv_write(f.rsi, cnt, f.r8 as *const u8) };
+                core::ptr::write_volatile(dbg, if r == 0 { 3 } else { 2 });
                 if r == 0 { 0 } else { u64::MAX }
-            } else { u64::MAX };
+            } else {
+                core::ptr::write_volatile(dbg, 4);
+                u64::MAX
+            };
             return 0;
         }
         // 非阻塞: 空则返回 0, 由调用方让出后重试 (汇编中断侧无唤醒钩子)
@@ -1064,9 +1077,17 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             f.rax = kb_take(dst, len) as u64;
             return 0;
         }
-        // 1 = SYS_WRITE 的 Linux 兼容形态: fd 1 → 行11, fd 2 → 行14, fd 3 → 行20 (不走能力门)
-        if f.rax == 1 && (f.rdi == 1 || f.rdi == 2 || f.rdi == 3) {
-            let row = if f.rdi == 2 { 14 } else if f.rdi == 3 { 20 } else { 11 };
+        // 1 = SYS_WRITE 的 Linux 兼容形态: fd1→行11, fd2→行14, fd3→行20, fd4→行21 (不走能力门)
+        if f.rax == 1 && (f.rdi == 1 || f.rdi == 2 || f.rdi == 3 || f.rdi == 4) {
+            let row = if f.rdi == 2 {
+                14
+            } else if f.rdi == 3 {
+                20
+            } else if f.rdi == 4 {
+                21
+            } else {
+                11
+            };
             let len = if f.rdx > 64 { 64 } else { f.rdx } as usize;
             let src = f.rsi as *const u8;
             let mut k = 0usize;
@@ -1390,7 +1411,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
 
         let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
         (*s).adopt_current(); // 现在跑着的 kernel_main/shell 是任务 0
-        // MFS ring3 服务: 按规范装载本机 MSVC 构建的 mfs.bin
+        // spawn_mfs_app(); // 暂不启用: 依赖 ATA 驱动修复
         let sa = core::ptr::addr_of_mut!(STACK_A) as u64 + 16384;
         let sb = core::ptr::addr_of_mut!(STACK_B) as u64 + 16384;
         let a = (*s).spawn(thread_alpha as u64, sa);

@@ -56,13 +56,16 @@ ata_wait_drq:
     xor %r9d, %r9d
 1:  movw $0x1F7, %dx
     inb %dx, %al
+    testb $0x80, %al            /* BSY 未清: 继续等, 否则残留 DRQ 会让我们提前写数据 */
+    jnz 4f
     testb $0x08, %al            /* DRQ */
     jnz 2f
     testb $0x01, %al            /* ERR 提前退出 */
     jnz 3f
-    inc %r9d
+4:  inc %r9d
     cmpq $5000000, %r9
     jb 1b
+    jmp 3f
 3:  movl $-1, %eax
     ret
 2:  xor %eax, %eax
@@ -148,7 +151,7 @@ ata_drv_read:
     call ata_wait_bsy
     /* 设备寄存器: 0x40 | (master) */
     movw $0x1F6, %dx
-    movb $0x40, %al
+    movb $0xE0, %al
     outb %al, %dx
     /* 扇区数高字节 */
     movw $0x1F2, %dx
@@ -186,7 +189,7 @@ ata_drv_read:
     outb %al, %dx
     /* 命令 0x24 = 读 LBA48 */
     movw $0x1F7, %dx
-    movb $0x24, %al
+    movb $0x20, %al
     outb %al, %dx
     /* 等数据就绪 */
     call ata_wait_drq
@@ -223,7 +226,7 @@ ata_drv_write:
     movq %rdi, %r14             /* lba */
     call ata_wait_bsy
     movw $0x1F6, %dx
-    movb $0x40, %al
+    movb $0xE0, %al
     outb %al, %dx
     movw $0x1F2, %dx
     movl %r13d, %eax
@@ -257,7 +260,7 @@ ata_drv_write:
     outb %al, %dx
     /* 命令 0x34 = 写 LBA48 */
     movw $0x1F7, %dx
-    movb $0x34, %al
+    movb $0x30, %al
     outb %al, %dx
     call ata_wait_drq
     testl %eax, %eax
