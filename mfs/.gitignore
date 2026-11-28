@@ -1,0 +1,12 @@
+*.o
+test_base
+test_tree
+test_ops
+test_log
+test_power
+test_space
+test_gc
+test_corrupt
+test_ipc
+mkmfs
+hello
