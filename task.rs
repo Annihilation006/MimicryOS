@@ -12,9 +12,12 @@ pub const UDATA: u64 = 0x23; // 0x20|3
 pub struct Task {
     pub rsp: u64, // 指向 gpr 块; 0 = 还没被打断过
     pub live: bool,
-    pub dead: bool,   // 已退出: 槽位可回收; 阻塞的任务只是 live=false
-    pub prio: u8,     // 优先级, 数小者优先, 默认 1
-    pub irq_top: u64, // 该任务的内核中断栈顶 (TSS.RSP0), 0 = 未分配
+    pub dead: bool,      // 已退出: 槽位可回收; 阻塞的任务只是 live=false
+    pub prio: u8,        // 优先级, 数小者优先, 默认 1
+    pub parent: u16,     // 父任务槽号; 0xFFFF = 无父
+    pub exit_code: u8,   // 子退出码, 父 wait/take_exitev 取走
+    pub exitev: bool,    // 子退出事件未消费
+    pub irq_top: u64,    // 该任务的内核中断栈顶 (TSS.RSP0), 0 = 未分配
 }
 
 // 定时睡眠表项: 到点被 tick 钩子唤醒
@@ -37,7 +40,7 @@ pub struct Scheduler {
 impl Scheduler {
     pub const fn new() -> Self {
         Scheduler {
-            t: [Task { rsp: 0, live: false, dead: false, prio: 1, irq_top: 0 }; 14],
+            t: [Task { rsp: 0, live: false, dead: false, prio: 1, parent: 0xFFFF, exit_code: 0, exitev: false, irq_top: 0 }; 14],
             n: 0,
             cur: 0,
             sleepers: [Sleeper { task: 0, deadline: 0, used: false }; NSLEEP],
@@ -51,7 +54,7 @@ impl Scheduler {
             return usize::MAX;
         }
         let t = core::ptr::addr_of_mut!(self.t) as *mut Task;
-        *t.add(self.n) = Task { rsp: 0, live: true, dead: false, prio: 1, irq_top: 0 };
+        *t.add(self.n) = Task { rsp: 0, live: true, dead: false, prio: 1, parent: 0xFFFF, exit_code: 0, exitev: false, irq_top: 0 };
         self.n += 1;
         self.cur = 0;
         self.n - 1
@@ -90,6 +93,53 @@ impl Scheduler {
         if idx < self.n {
             let t = core::ptr::addr_of_mut!(self.t) as *mut Task;
             (*t.add(idx)).prio = prio;
+        }
+    }
+
+    // ---- 父子语义: spawn 记父, 子退出时给父留退出码 ----
+    pub unsafe fn set_parent(&mut self, child: usize, parent: usize) {
+        if child < self.n {
+            let t = core::ptr::addr_of_mut!(self.t) as *mut Task;
+            (*t.add(child)).parent = parent as u16;
+        }
+    }
+
+    pub fn parent_of(&self, idx: usize) -> Option<usize> {
+        if idx >= self.n {
+            return None;
+        }
+        let t = core::ptr::addr_of!(self.t) as *const Task;
+        let p = unsafe { (*t.add(idx)).parent };
+        if p == 0xFFFF {
+            None
+        } else {
+            Some(p as usize)
+        }
+    }
+
+    // 子退出: 记退出码并置 exitev 事件位 (父 wait 时取走)
+    pub fn child_exit(&mut self, child: usize, code: u8) {
+        if child >= self.n {
+            return;
+        }
+        let t = core::ptr::addr_of_mut!(self.t) as *mut Task;
+        unsafe {
+            (*t.add(child)).exit_code = code;
+            (*t.add(child)).exitev = true;
+        }
+    }
+
+    pub fn take_exitev(&mut self, child: usize) -> Option<u8> {
+        if child >= self.n {
+            return None;
+        }
+        let t = core::ptr::addr_of_mut!(self.t) as *mut Task;
+        let task = unsafe { &mut *t.add(child) };
+        if task.exitev {
+            task.exitev = false;
+            Some(task.exit_code)
+        } else {
+            None
         }
     }
 
@@ -239,12 +289,12 @@ impl Scheduler {
         let mut i = 0usize;
         while i < self.n {
             if (*t.add(i)).dead {
-                *t.add(i) = Task { rsp: frame, live: true, dead: false, prio: 1, irq_top: (*t.add(i)).irq_top };
+                *t.add(i) = Task { rsp: frame, live: true, dead: false, prio: 1, parent: 0xFFFF, exit_code: 0, exitev: false, irq_top: (*t.add(i)).irq_top };
                 return Some(i);
             }
             i += 1;
         }
-        *t.add(self.n) = Task { rsp: frame, live: true, dead: false, prio: 1, irq_top: 0 };
+        *t.add(self.n) = Task { rsp: frame, live: true, dead: false, prio: 1, parent: 0xFFFF, exit_code: 0, exitev: false, irq_top: 0 };
         self.n += 1;
         Some(self.n - 1)
     }
@@ -441,5 +491,28 @@ mod tests {
             assert_eq!(s.schedule(0x51_0000), 0x50_0000);
             assert_eq!(s.schedule(0x52_0000), 0x51_0000);
         }
+    }
+
+    #[test]
+    fn t11_parent_child_exit_event() {
+        let (_s0, t0) = mkstack();
+        let (_s1, t1) = mkstack();
+        let mut s = Scheduler::new();
+        unsafe {
+            s.spawn(0x1000, t0); // 0 = 父
+            s.spawn(0x2000, t1); // 1 = 子
+        }
+        unsafe { s.set_parent(1, 0) };
+        assert_eq!(s.parent_of(1), Some(0));
+        assert_eq!(s.parent_of(0), None);
+        // 子未退出: 无事件
+        assert_eq!(s.take_exitev(1), None);
+        // 子退出带码: 事件可被取走一次
+        s.child_exit(1, 42);
+        assert_eq!(s.take_exitev(1), Some(42));
+        assert_eq!(s.take_exitev(1), None);
+        // 越界安全
+        assert_eq!(s.take_exitev(99), None);
+        assert_eq!(s.parent_of(99), None);
     }
 }

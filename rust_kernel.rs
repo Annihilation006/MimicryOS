@@ -757,7 +757,7 @@ const USER_BRK_END: u64 = 0x0140_0000;
 
 /// 把 tmpfs 里的 ELF 镜像装载成 ring3 任务。arg 为启动参数 (≤64B)。
 /// 返回任务槽号, 失败 u64::MAX。
-unsafe fn spawn_elf_image(bin: &[u8], arg: &[u8]) -> u64 {
+unsafe fn spawn_elf_image(bin: &[u8], arg: &[u8], parent: usize) -> u64 {
     let dbg = core::ptr::addr_of_mut!(SPAWN_DBG);
     *dbg = 0;
     // 领一个空闲装载窗口 (与任务槽绑定, 退出时归还)
@@ -843,6 +843,8 @@ unsafe fn spawn_elf_image(bin: &[u8], arg: &[u8]) -> u64 {
         Some(i) => {
             // late spawn 补配独立中断栈, 槽位固定映射不会与 init 任务相撞
             (*s).set_irq_top(i as usize, irq_top_for(i as usize));
+            // 记父子关系: 子退出时发事件唤醒父 (SYS_WAIT)
+            (*s).set_parent(i as usize, parent);
             // 窗口与任务槽绑定, 退出时按槽归还
             *wt.add(w) = i;
             i as u64
@@ -955,6 +957,23 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 }
                 k += 1;
             }
+            // 退出码记给父: 有父则发退出事件并唤醒阻塞中的父
+            (*s).child_exit(me, f.rdi as u8);
+            if let Some(p) = (*s).parent_of(me) {
+                (*s).wake(p);
+            }
+            f.rax = 0;
+            return rust_schedule(frame as u64);
+        }
+        // 16 = WAIT: rsi = 子槽号 → rax = 退出码; 事件未到则阻塞等唤醒
+        if f.rax == 16 {
+            let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+            let child = f.rsi as usize;
+            if let Some(code) = (*s).take_exitev(child) {
+                f.rax = code as u64;
+                return 0;
+            }
+            (*s).block_cur();
             f.rax = 0;
             return rust_schedule(frame as u64);
         }
@@ -1007,7 +1026,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                         if n == 0 {
                             u64::MAX
                         } else {
-                            spawn_elf_image(&bin[..n], &arg[..alen])
+                            spawn_elf_image(&bin[..n], &arg[..alen], (*core::ptr::addr_of_mut!(SCHED)).cur_index())
                         }
                     }
                     None => u64::MAX,
@@ -1395,7 +1414,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         patch_user_region(elf_stack_top - 4096);
         // argv 端到端: 与 ELF 初始 spawn 完全同上下文 (enable 前直接装载),
         // 参数 "WORLD" 走栈页参数块, 程序 write(fd3) 画到行 20
-        spawn_elf_image(core::slice::from_raw_parts(vp, vn), b"WORLD");
+        spawn_elf_image(core::slice::from_raw_parts(vp, vn), b"WORLD", usize::MAX);
         0
     }
 }
@@ -1455,7 +1474,7 @@ pub extern "C" fn rust_spawn_file(name: *const u8, arg: *const u8, arglen: u64) 
                     return u64::MAX;
                 }
                 *dbg = 0xC0 | (n as u32 & 0xFF); // 读到的长度低 8 位
-                let r = spawn_elf_image(&bin[..n], &ab[..alen]);
+                let r = spawn_elf_image(&bin[..n], &ab[..alen], usize::MAX);
                 *dbg = 0xC3;
                 r
             }
