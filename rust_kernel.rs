@@ -658,6 +658,8 @@ extern "C" {
     fn capacct_init(); // capacct.c: 能力归属账本清零
     fn capacct_note(slot: u32, task: u8);
     fn capacct_reap(task: u8, out: *mut u32, max: i32) -> i32;
+    fn ata_drv_read(lba: u64, count: u16, buf: *mut u8) -> i32;
+    fn ata_drv_write(lba: u64, count: u16, buf: *const u8) -> i32;
 }
 
 // Rust 侧自己的 tick 计数 (rust_tick_hook 每 tick +1), 睡眠时限的基准
@@ -978,6 +980,16 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             return rust_schedule(frame as u64);
         }
         // 0 = SYS_READ (Linux ABI): rdi=fd rsi=buf rdx=len, 从 kbdrv 汇编队列取
+        // 17/18 = BLKRD/BLKWR: rdi=令牌 rsi=lba rdx=扇区数 r8=缓冲 (MFS 等 ring3 文件系统用)
+        if f.rax == 17 || f.rax == 18 {
+            let op = f.rax;
+            f.rax = if fb_cap_check(f.rdi as u32) {
+                let cnt = if f.rdx > 8 { 8 } else { f.rdx } as u16;
+                let r = if op == 17 { ata_drv_read(f.rsi, cnt, f.r8 as *mut u8) } else { ata_drv_write(f.rsi, cnt, f.r8 as *const u8) };
+                if r == 0 { 0 } else { u64::MAX }
+            } else { u64::MAX };
+            return 0;
+        }
         // 非阻塞: 空则返回 0, 由调用方让出后重试 (汇编中断侧无唤醒钩子)
         if f.rax == 0 {
             let len = if f.rdx > 64 { 64 } else { f.rdx } as usize;
