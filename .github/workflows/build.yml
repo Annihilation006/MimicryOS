@@ -54,7 +54,9 @@ jobs:
       - name: Extract text section
         working-directory: mfs
         shell: cmd
-        run: llvm-objcopy -O binary --only-section=.text mfs.exe mfs.bin
+        run: |
+          set PATH=%ProgramFiles%\LLVM\bin;%PATH%
+          llvm-objcopy -O binary --only-section=.text mfs.exe mfs.bin
       - name: Show size
         working-directory: mfs
         shell: cmd
