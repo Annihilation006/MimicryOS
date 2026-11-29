@@ -27,6 +27,16 @@ jobs:
         working-directory: net
         run: CC=gcc sh build.sh
 
+  pkg-host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSL dev
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - name: Build and run package manager host regression (M0)
+        working-directory: pkg
+        run: CC=gcc sh build.sh
+
   kernel:
     runs-on: ubuntu-latest
     steps:
@@ -105,6 +115,7 @@ jobs:
     needs:
       - mfs-host-tests
       - net-host-tests
+      - pkg-host-tests
       - mfs-flat
       - image
     runs-on: ubuntu-latest
