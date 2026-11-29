@@ -3,4 +3,5 @@ test_frame
 test_eth
 test_tcp
 test_dns
+test_stack
 *.o

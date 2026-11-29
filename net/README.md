@@ -40,6 +40,17 @@ GitHub Actions 的 `net-host-tests` job 每次 push/PR 自动跑这套测试，
    之后由 `net_tcp_tick(pcb, now)` 以 PIT tick 驱动；超时 5 次转 `TCP_ERROR`。
    起始 RTO 1 秒（100 tick），每次翻倍。
 
+## 统一协议栈（`stack.c/.h`，规范第 8 节）
+
+`net_stack` 把上述模块收口成一个服务核心，对外只依赖四个平台函数：
+`recv_frame` / `send_frame` / `now` / `rand`（`net_platform`）。
+
+- 已测试：`net_stack_init`、`net_stack_poll`（ARP 请求/应答、ARP 缓存学习）、
+  `net_stack_ping`（ARP + ICMP echo）、`net_stack_resolve`（UDP/DNS 查询与应答解析）。
+- **部分实现、未做端到端测试**：`net_stack_http_get` 的 TCP 连接/GET/收响应流程
+  （框架已写，但测试需注入完整 SYN+ACK→数据→FIN 序列，尚未覆盖）。
+  端到端验收（规范第 10 节 HTTP 条目）完成前，不要把它当作已验证功能。
+
 ## 平台抽象（进入 M1 时要接的四个函数）
 
 规范要求协议栈核心只依赖「收帧、发帧、取时间、取随机数」四个函数：

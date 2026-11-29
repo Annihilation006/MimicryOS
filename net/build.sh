@@ -23,4 +23,8 @@ echo "-- DNS --"
 $CC $CFLAGS dns.c test_dns.c -o test_dns
 ./test_dns
 
+echo "-- 统一协议栈（ARP/ping/DNS 环回） --"
+$CC $CFLAGS frame.c eth.c tcp.c dns.c stack.c test_stack.c -o test_stack
+./test_stack
+
 echo "✅ M0 HOST TESTS PASS"
