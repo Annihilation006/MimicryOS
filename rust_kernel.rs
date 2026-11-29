@@ -62,6 +62,8 @@ mod translator;
 mod elfprog;
 #[path = "fat12.rs"]
 mod fat12;
+#[path = "ioport.rs"]
+mod ioport;
 
 use core::panic::PanicInfo;
 
@@ -107,6 +109,12 @@ extern "C" {
     fn asm_write_cr3(val: u64);
     fn asm_cpuid(leaf: u32, subleaf: u32, out: *mut u32);
     fn asm_invlpg(addr: u64);
+}
+
+/* ---- ioport.S 提供的 32 位端口原语（网络规范 N2）---- */
+extern "C" {
+    fn port_inl(port: u16) -> u32;
+    fn port_outl(port: u16, val: u32);
 }
 
 // ============================================================
@@ -628,6 +636,110 @@ pub extern "C" fn rust_vmo_unref(handle: i32) -> i32 {
 }
 
 // ============================================================
+// DMA 缓冲（网络规范 N4）
+// 驱动服务需要一块物理连续、可被网卡 DMA 读写、同时用户态也能访问的
+// 内存。内核划出专用区域：物理地址写进网卡描述符，用户态拿直映射
+// 虚拟地址读写同一份物理内存。
+// ============================================================
+
+const NDMA: usize = 8;
+const DMA_MAX_PAGES: usize = 64;
+
+#[derive(Clone, Copy)]
+struct DmaBuf {
+    phys: u64,
+    npages: usize,
+    in_use: bool,
+}
+
+static mut DMA_TABLE: [DmaBuf; NDMA] =
+    [DmaBuf { phys: 0, npages: 0, in_use: false }; NDMA];
+
+/// 分配物理连续的 DMA 区。返回句柄，失败返回 -1。
+#[no_mangle]
+pub extern "C" fn rust_dma_alloc(pages: u64) -> i32 {
+    if pages == 0 || pages as usize > DMA_MAX_PAGES {
+        return -1;
+    }
+    unsafe {
+        let fa = match fa_opt() {
+            Some(f) => f,
+            None => return -3,
+        };
+        // 连续分配: DMA 缓冲必须物理连续，普通 next-fit 拿不到保证
+        let start = match fa.alloc_contiguous(pages as usize) {
+            Some(f) => f,
+            None => return -2,
+        };
+        let phys = (start as u64) * frame::FRAME_SIZE;
+        let table = core::ptr::addr_of_mut!(DMA_TABLE) as *mut DmaBuf;
+        for i in 0..NDMA {
+            let slot = &mut *table.add(i);
+            if !slot.in_use {
+                slot.phys = phys;
+                slot.npages = pages as usize;
+                slot.in_use = true;
+                return i as i32;
+            }
+        }
+        // 表满: 归还刚分配的帧
+        fa.free(start);
+        -4
+    }
+}
+
+/// 取 DMA 区的物理地址与用户态虚拟地址，写入 out[2]。
+/// out[0] = 物理地址（写进网卡描述符）
+/// out[1] = 用户态虚拟地址（直映射）
+#[no_mangle]
+pub extern "C" fn rust_dma_addr(handle: i32, out: *mut u64) -> i32 {
+    if handle < 0 || handle as usize >= NDMA {
+        return -1;
+    }
+    unsafe {
+        let slot = &*(core::ptr::addr_of_mut!(DMA_TABLE) as *const DmaBuf).add(handle as usize);
+        if !slot.in_use {
+            return -2;
+        }
+        let virt = if frame::DIRECT {
+            slot.phys + frame::DIRECT_BASE
+        } else {
+            slot.phys
+        };
+        *out = slot.phys;
+        *out.add(1) = virt;
+        0
+    }
+}
+
+/// 归还 DMA 区
+#[no_mangle]
+pub extern "C" fn rust_dma_free(handle: i32) -> i32 {
+    if handle < 0 || handle as usize >= NDMA {
+        return -1;
+    }
+    unsafe {
+        let fa = match fa_opt() {
+            Some(f) => f,
+            None => return -3,
+        };
+        let slot = &mut *(core::ptr::addr_of_mut!(DMA_TABLE) as *mut DmaBuf).add(handle as usize);
+        if !slot.in_use {
+            return -2;
+        }
+        let start = (slot.phys / frame::FRAME_SIZE) as usize;
+        let n = slot.npages;
+        slot.in_use = false;
+        slot.phys = 0;
+        slot.npages = 0;
+        for i in 0..n {
+            fa.free(start + i);
+        }
+        0
+    }
+}
+
+// ============================================================
 // 抢占式调度（03-process 第一步）+ 两个 Rust 内核线程
 // ============================================================
 
@@ -1005,6 +1117,43 @@ fn fb_cap_check(token: u32) -> bool {
     }
 }
 
+// 能力检查: 令牌得是 CAP_IOPORT 槽位，且端口在授权范围内才放行
+// (网络规范 N2: 按端口范围授予用户态驱动服务)
+fn iopl_cap_check(token: u32, port: u16) -> bool {
+    unsafe {
+        let c: *mut Option<capability::CSpace> = core::ptr::addr_of_mut!(CAPS);
+        match (*c).as_mut() {
+            Some(cs) => match cs.lookup(token) {
+                Some((t, id)) if t == capability::CAP_IOPORT => ioport::port_allowed(id, port),
+                _ => false,
+            },
+            None => false,
+        }
+    }
+}
+
+// 能力检查: DMA 缓冲也走 CAP_IOPORT 能力（驱动服务持有硬件能力）
+fn dma_cap_check(token: u32) -> bool {
+    unsafe {
+        let c: *mut Option<capability::CSpace> = core::ptr::addr_of_mut!(CAPS);
+        match (*c).as_mut() {
+            Some(cs) => matches!(cs.lookup(token), Some((t, _)) if t == capability::CAP_IOPORT),
+            None => false,
+        }
+    }
+}
+
+// 能力检查: 任务能力（init 持有它启动过的任务）
+fn task_cap_check(token: u32) -> bool {
+    unsafe {
+        let c: *mut Option<capability::CSpace> = core::ptr::addr_of_mut!(CAPS);
+        match (*c).as_mut() {
+            Some(cs) => matches!(cs.lookup(token), Some((t, _)) if t == capability::CAP_TASK),
+            None => false,
+        }
+    }
+}
+
 // int0x80 跳板落点: 返回新 rsp (0=原地), yield/阻塞靠它换栈
 #[no_mangle]
 pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
@@ -1279,6 +1428,118 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 f.rax = n as u64;
             }
             return 0;
+        }
+        // 3 = SYS_IO_READ: rdi=IO cap, rsi=port, rdx=size(1/2/4) → rax=value
+        if f.rax == syscall::SYS_IO_READ {
+            let port = f.rsi as u16;
+            if !iopl_cap_check(f.rdi as u32, port) { f.rax = u64::MAX; return 0; }
+            let size = f.rdx as u32;
+            let val: u64 = match size {
+                1 => (unsafe { port_inl(port) } & 0xFF) as u64,
+                2 => (unsafe { port_inl(port) } & 0xFFFF) as u64,
+                4 => (unsafe { port_inl(port) }) as u64,
+                _ => { f.rax = u64::MAX; return 0; }
+            };
+            f.rax = val;
+            return 0;
+        }
+        // 19 = SYS_IO_WRITE: rdi=IO cap, rsi=port, rdx=size, r10=value → rax=0
+        if f.rax == syscall::SYS_IO_WRITE {
+            let port = f.rsi as u16;
+            if !iopl_cap_check(f.rdi as u32, port) { f.rax = u64::MAX; return 0; }
+            let size = f.rdx as u32;
+            let value = f.r10 as u32;
+            match size {
+                1 => unsafe { port_outl(port, value & 0xFF) },
+                2 => unsafe { port_outl(port, value & 0xFFFF) },
+                4 => unsafe { port_outl(port, value) },
+                _ => { f.rax = u64::MAX; return 0; }
+            }
+            f.rax = 0;
+            return 0;
+        }
+        // 20 = SYS_PCI_READ: rdi=IO cap, rsi=bus, rdx=slot, r10=func, r8=off → rax=value
+        // 21 = SYS_PCI_WRITE: 同上, r9=value
+        // PCI 配置走 0xCF8/0xCFC 两个端口, 两者都要在授权范围内
+        if f.rax == syscall::SYS_PCI_READ || f.rax == syscall::SYS_PCI_WRITE {
+            let tok = f.rdi as u32;
+            if !iopl_cap_check(tok, 0xCF8) || !iopl_cap_check(tok, 0xCFC) {
+                f.rax = u64::MAX;
+                return 0;
+            }
+            let bus = f.rsi as u8;
+            let slot = f.rdx as u8;
+            let func = f.r10 as u8;
+            let off = f.r8 as u8;
+            let addr = (1u32 << 31) | ((bus as u32) << 16) | ((slot as u32) << 11) |
+                       ((func as u32) << 8) | (off as u32 & 0xFC);
+            unsafe {
+                port_outl(0xCF8, addr);
+                if f.rax == syscall::SYS_PCI_READ {
+                    f.rax = port_inl(0xCFC) as u64;
+                } else {
+                    port_outl(0xCFC, f.r9 as u32);
+                    f.rax = 0;
+                }
+            }
+            return 0;
+        }
+        // 22/23/24 = DMA_ALLOC / DMA_ADDR / DMA_FREE
+        // 规范 N4: 内核划出专用 DMA 区, 驱动服务拿物理地址写网卡描述符
+        if f.rax == syscall::SYS_DMA_ALLOC {
+            if !dma_cap_check(f.rdi as u32) { f.rax = u64::MAX; return 0; }
+            f.rax = rust_dma_alloc(f.rsi) as u64;
+            return 0;
+        }
+        if f.rax == syscall::SYS_DMA_ADDR {
+            if !dma_cap_check(f.rdi as u32) { f.rax = u64::MAX; return 0; }
+            f.rax = rust_dma_addr(f.rsi as i32, f.rdx as *mut u64) as u64;
+            return 0;
+        }
+        if f.rax == syscall::SYS_DMA_FREE {
+            if !dma_cap_check(f.rdi as u32) { f.rax = u64::MAX; return 0; }
+            f.rax = rust_dma_free(f.rsi as i32) as u64;
+            return 0;
+        }
+        // 25 = SYS_TASK_TERM: rdi=TASK cap, rsi=任务槽号 → rax=0
+        // 规范 I3: init 能终止它启动的任务
+        if f.rax == syscall::SYS_TASK_TERM {
+            if !task_cap_check(f.rdi as u32) { f.rax = u64::MAX; return 0; }
+            let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+            let target = f.rsi as usize;
+            // 只能终止自己的子任务, 不能终止自己
+            let me = (*s).cur_index();
+            if target == me || (*s).parent_of(target) != Some(me) {
+                f.rax = u64::MAX;
+                return 0;
+            }
+            (*s).kill(target);
+            f.rax = 0;
+            return 0;
+        }
+        // 26 = SYS_TASK_WAIT: rdi=TASK cap, rsi=子槽号, rdx=out[1](退出码) → rax=0
+        // 规范 I2: 任务退出通知, 父任务可取退出码
+        if f.rax == syscall::SYS_TASK_WAIT {
+            if !task_cap_check(f.rdi as u32) { f.rax = u64::MAX; return 0; }
+            let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+            let child = f.rsi as usize;
+            let me = (*s).cur_index();
+            if (*s).parent_of(child) != Some(me) {
+                f.rax = u64::MAX;
+                return 0;
+            }
+            if let Some(code) = (*s).take_exitev(child) {
+                if f.rdx != 0 {
+                    let out = f.rdx as *mut u8;
+                    core::ptr::write_volatile(out, code);
+                }
+                f.rax = 0;
+                return 0;
+            }
+            // 还没退出: 登记等待, 阻塞
+            (*s).block_cur();
+            f.rax = 0;
+            return rust_schedule(frame as u64);
         }
         let mut fb = syscall::Framebuffer {
             base: FB_BASE,

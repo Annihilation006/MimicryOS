@@ -10,3 +10,8 @@ Thumbs.db
 *.iso
 font.o
 uapp/*.bin
+
+# 用户态服务构建产物
+netdrv/*.o
+netdrv/*.elf
+netdrv/*.bin

@@ -4,6 +4,7 @@
 pub const CAP_ENDPOINT: u32 = 1;
 pub const CAP_VMO: u32 = 2;
 pub const CAP_TASK: u32 = 3;
+pub const CAP_IOPORT: u32 = 4;   /* I/O 端口与 PCI 配置空间访问（网络驱动用） */
 
 pub const NO_SLOT: u32 = u32::MAX;
 

@@ -227,6 +227,26 @@ impl Scheduler {
         (*t.add(self.cur)).dead = true;
     }
 
+    // 终止指定任务 (init 规范 I3): 标记 dead 并给父留退出事件
+    pub unsafe fn kill(&mut self, idx: usize) -> bool {
+        if idx >= self.n {
+            return false;
+        }
+        let t = core::ptr::addr_of_mut!(self.t) as *mut Task;
+        let task = &mut *t.add(idx);
+        if task.dead {
+            return false;
+        }
+        task.live = false;
+        task.dead = true;
+        let parent = task.parent;
+        if parent != 0xFFFF {
+            self.child_exit(idx, 0xFF);
+            self.wake(parent as usize);
+        }
+        true
+    }
+
     pub unsafe fn wake(&mut self, idx: usize) -> bool {
         if idx < self.n {
             let t = core::ptr::addr_of_mut!(self.t) as *mut Task;
