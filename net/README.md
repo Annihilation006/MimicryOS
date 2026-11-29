@@ -47,9 +47,10 @@ GitHub Actions 的 `net-host-tests` job 每次 push/PR 自动跑这套测试，
 
 - 已测试：`net_stack_init`、`net_stack_poll`（ARP 请求/应答、ARP 缓存学习）、
   `net_stack_ping`（ARP + ICMP echo）、`net_stack_resolve`（UDP/DNS 查询与应答解析）。
-- **部分实现、未做端到端测试**：`net_stack_http_get` 的 TCP 连接/GET/收响应流程
-  （框架已写，但测试需注入完整 SYN+ACK→数据→FIN 序列，尚未覆盖）。
-  端到端验收（规范第 10 节 HTTP 条目）完成前，不要把它当作已验证功能。
+- `net_stack_http_get` 已做端到端主机测试（`test_http.c`，脚本化对端注入
+  SYN+ACK→HTTP 响应→FIN），覆盖规范第 10 节 HTTP 条目。
+- 注意：端到端测试用脚本化对端，验证的是协议栈**逻辑正确性**，不是真实网络连通性；
+  真实网卡要等 M1。
 
 ## 平台抽象（进入 M1 时要接的四个函数）
 

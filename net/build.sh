@@ -27,4 +27,8 @@ echo "-- 统一协议栈（ARP/ping/DNS 环回） --"
 $CC $CFLAGS frame.c eth.c tcp.c dns.c stack.c test_stack.c -o test_stack
 ./test_stack
 
+echo "-- HTTP GET 端到端（DNS→TCP→GET→响应） --"
+$CC $CFLAGS frame.c eth.c tcp.c dns.c stack.c test_http.c -o test_http
+./test_http
+
 echo "✅ M0 HOST TESTS PASS"

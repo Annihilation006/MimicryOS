@@ -4,4 +4,5 @@ test_eth
 test_tcp
 test_dns
 test_stack
+test_http
 *.o
