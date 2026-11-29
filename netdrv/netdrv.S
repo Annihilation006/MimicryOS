@@ -1,0 +1,558 @@
+/* netdrv/netdrv.S — 用户态网卡驱动服务（RTL8139）
+ *
+ * 网络规范 §2/§4：驱动服务是 Ring3 进程，只做硬件搬运，不解析任何上层
+ * 协议；协议栈服务是另一个 Ring3 进程，两者只靠 IPC 帧通道通信。
+ * 规范 §7 红线：驱动服务只持硬件能力，不持协议栈或应用的任何能力。
+ *
+ * 内核只提供能力（规范 N1/N2/N4）：
+ *   SYS_IO_READ(3) / SYS_IO_WRITE(19)      端口 I/O，范围受 CAP_IOPORT 约束
+ *   SYS_PCI_READ(20) / SYS_PCI_WRITE(21)   PCI 配置空间
+ *   SYS_DMA_ALLOC(22) / DMA_ADDR(23)       物理连续的 DMA 缓冲
+ *
+ * 装载约定（网络规范 §8，与 MFS 规范 5.2/5.3 相同）：
+ *   平坦二进制装载到 0x400000，代码位置无关，入口结束调 SYS_EXIT(60)，
+ *   不依赖 .bss，缓冲区来自 SYS_BRK。
+ *
+ * 本文件用 GAS / AT&T 语法。
+ */
+
+/* ---- syscall 号 ---- */
+    .set SYS_IO_READ,      3
+    .set SYS_IPC_SEND,     4
+    .set SYS_YIELD,       12
+    .set SYS_SLEEP,       14
+    .set SYS_BRK,         15
+    .set SYS_IO_WRITE,    19
+    .set SYS_PCI_READ,    20
+    .set SYS_PCI_WRITE,   21
+    .set SYS_DMA_ALLOC,   22
+    .set SYS_DMA_ADDR,    23
+    .set SYS_CAP_GET,     27
+    .set SYS_EXIT,        60
+
+/* ---- RTL8139 寄存器 ---- */
+    .set RTL_MAC0,      0x00
+    .set RTL_TSD0,      0x10
+    .set RTL_TSAD0,     0x20
+    .set RTL_RXBUF,     0x30
+    .set RTL_CHIPCMD,   0x37
+    .set RTL_CAPR,      0x38
+    .set RTL_CBR,       0x3A
+    .set RTL_RXCONFIG,  0x44
+
+    .set RTL_CMD_RESET, 0x10
+    .set RTL_CMD_RXENB, 0x08
+    .set RTL_CMD_TXENB, 0x04
+    .set RTL_TSD_OK,    0x8000
+    .set RTL_TSD_SIZE,  0x1FFF
+
+    .set RTL_RXBUF_SIZE, 8192
+    .set RTL_RXHDR,      4      /* QEMU 接收环头: status(2) + length(2) */
+    .set RTL_CAPR_OFF,   16     /* CAPR 寄存器值 = 内部读指针 - 16 */
+
+/* ---- 常量 ---- */
+    .set PCI_VENDOR_RTL,  0x10EC
+    .set PCI_DEVICE_8139, 0x8139
+    .set DMA_RX_PAGES,    2      /* 8KB 接收环 = 2 页 */
+    .set DMA_TX_PAGES,    1      /* 2KB 发送缓冲 */
+    .set FRAME_MAX,       1514
+    .set FRAME_MIN,       60
+
+/* 令牌与端点由内核写入本镜像的 .data 段 (位置无关, 随镜像走),
+ * netdrv 用 RIP 相对寻址读取, 无需固定虚拟地址 */
+
+/* 帧通道: 驱动→协议栈 */
+    .set CHAN_RX_EP,      3
+
+/* =========================================================================
+ * 入口
+ * ======================================================================= */
+    .section .text
+    .globl _start
+_start:
+    /* 令牌放栈上 (镜像的 .data 段只读, 写不进去);
+     * 栈帧: rbp 指向初始栈顶, 令牌槽在 -8/-16 */
+    mov %rsp, %rbp
+    /* 取 I/O 硬件能力令牌 (内核按用途发放) */
+    mov $1, %edi
+    mov $SYS_CAP_GET, %eax
+    int $0x80
+    mov %rax, %rbx
+    mov %ebx, %r12d
+    test %r12d, %r12d
+    jz L_fail_noToken
+    cmp $-1, %rax
+    je L_fail_noToken
+    mov %r12d, -8(%rbp)
+
+    /* 取帧通道端点令牌 */
+    mov $2, %edi
+    mov $SYS_CAP_GET, %eax
+    int $0x80
+    mov %eax, %r12d
+    mov %r12d, -16(%rbp)
+
+
+    /* ---- PCI 枚举: 找 10EC:8139 ---- */
+    call pci_find_rtl8139
+    test %eax, %eax
+    jz L_fail_noNic
+    mov %rax, %r12              /* r12d = io_base */
+
+    /* 读 MAC (6 字节) */
+    lea L_mac(%rip), %r13
+    xor %r14d, %r14d
+L_mac_loop:
+    mov %r12d, %edi
+    add %r14d, %edi
+    add $RTL_MAC0, %edi
+    call sys_inb
+    mov %al, (%r13,%r14)
+    inc %r14
+    cmp $6, %r14
+    jne L_mac_loop
+
+    /* ---- 申请用户态缓冲 (SYS_BRK): 不用 .bss ---- */
+    /* SYS_BRK(rdi=令牌, rsi=字节数) → rax=基址 */
+    mov %ebx, %edi
+    mov $0x2800, %esi             /* 要 10KB: 接收缓冲 1600 + 消息区 + 余量 */
+    mov $SYS_BRK, %eax
+    int $0x80
+    cmp $-1, %rax
+    je L_fail_noBrk
+    mov %rax, %r15                /* r15 = 缓冲基址 */
+
+    /* 布局: [0..1599] 接收帧缓冲, [1600..1647] IPC 消息 */
+    lea 1600(%r15), %r14          /* r14 = 消息区 */
+
+    /* ---- 分配 DMA 缓冲 ---- */
+    mov %rbx, %rdi
+    mov $DMA_RX_PAGES, %esi
+    mov $SYS_DMA_ALLOC, %eax
+    int $0x80
+    cmp $-1, %rax
+    je L_fail
+    mov %rax, %r13                /* r13 = rx dma 句柄 */
+
+    mov %rbx, %rdi
+    mov %r13d, %esi
+    lea L_dmaout(%rip), %rdx
+    mov $SYS_DMA_ADDR, %eax
+    int $0x80
+    cmp $0, %rax
+    jne L_fail
+    mov L_dmaout(%rip), %r8       /* r8 = rx 物理地址 */
+    mov L_dmaout+8(%rip), %r9     /* r9 = rx 虚拟地址 */
+
+    /* 发送缓冲 */
+    mov %rbx, %rdi
+    mov $DMA_TX_PAGES, %esi
+    mov $SYS_DMA_ALLOC, %eax
+    int $0x80
+    cmp $-1, %rax
+    je L_fail
+    mov %rax, %r13
+
+    mov %rbx, %rdi
+    mov %r13d, %esi
+    lea L_dmaout(%rip), %rdx
+    mov $SYS_DMA_ADDR, %eax
+    int $0x80
+    cmp $0, %rax
+    jne L_fail
+    mov L_dmaout(%rip), %r10      /* r10 = tx 物理地址 */
+    mov L_dmaout+8(%rip), %r11    /* r11 = tx 虚拟地址 */
+
+    /* ---- 配置网卡 ---- */
+    mov %r9d, %edi
+    mov $RTL_RXBUF_SIZE, %rcx
+    xor %eax, %eax
+    cld
+    rep stosb
+
+    mov %r12d, %edi
+    add $RTL_RXBUF, %edi
+    mov %r8d, %esi
+    call sys_outl
+
+    mov %r12d, %edi
+    add $RTL_RXCONFIG, %edi
+    mov $0x0E, %esi
+    call sys_outl
+
+    mov %r12d, %edi
+    add $RTL_CHIPCMD, %edi
+    mov $RTL_CMD_RXENB | RTL_CMD_TXENB, %esi
+    call sys_outb
+
+    /* 记状态 */
+    mov %r12d, L_io_base(%rip)
+    mov %r9, L_rx_virt(%rip)
+    mov %r10, L_tx_phys(%rip)
+    mov %r11, L_tx_virt(%rip)
+    mov %r15, L_buf(%rip)
+    mov %r14, L_msgbuf(%rip)
+    mov -16(%rbp), %eax
+
+    /* ---- 报告就绪 ---- */
+    lea L_msg_ok(%rip), %rsi
+    mov $L_msg_ok_len, %rdx
+    mov $5, %edi
+    mov $1, %eax
+    int $0x80
+
+    /* ---- 主循环 ---- */
+L_loop:
+    call nic_recv
+    test %eax, %eax
+    jz L_sleep
+
+    mov %rax, %rcx
+    call frame_forward
+
+L_sleep:
+    mov $1, %edi
+    mov $SYS_SLEEP, %eax
+    int $0x80
+    jmp L_loop
+
+L_fail_noToken:
+    lea L_msg_noTok(%rip), %rsi
+    mov $L_msg_noTok_len, %rdx
+    mov $5, %edi
+    mov $1, %eax
+    int $0x80
+    jmp L_fail_exit
+L_fail_noNic:
+    lea L_msg_noNic(%rip), %rsi
+    mov $L_msg_noNic_len, %rdx
+    mov $5, %edi
+    mov $1, %eax
+    int $0x80
+    jmp L_fail_exit
+L_fail_noBrk:
+    lea L_msg_noBrk(%rip), %rsi
+    mov $L_msg_noBrk_len, %rdx
+    mov $5, %edi
+    mov $1, %eax
+    int $0x80
+    jmp L_fail_exit
+L_fail:
+    lea L_msg_fail(%rip), %rsi
+    mov $L_msg_fail_len, %rdx
+    mov $5, %edi
+    mov $1, %eax
+    int $0x80
+L_fail_exit:
+    mov $60, %edi
+    mov $SYS_EXIT, %eax
+    int $0x80
+
+
+
+/* =========================================================================
+ * pci_find_rtl8139 — 返回 eax=io_base；找不到返回 0
+ * ======================================================================= */
+pci_find_rtl8139:
+    /* slot 计数放 r15: r8 是 syscall 的 off 参数寄存器, 不能当循环变量 */
+    xor %r15d, %r15d
+1:
+    mov %r15d, %esi            /* slot */
+    xor %edi, %edi              /* bus */
+    xor %edx, %edx              /* func */
+    xor %ecx, %ecx              /* off */
+    call sys_pci_read
+    mov %rax, %r9
+    mov %r9, %r10
+    and $0xFFFF, %r10d          /* vendor */
+    shr $16, %r9d               /* device */
+    cmp $PCI_VENDOR_RTL, %r10d
+    jne 2f
+    cmp $PCI_DEVICE_8139, %r9d
+    jne 2f
+
+    /* 命中: 启用 IO + 总线主控 */
+    mov %r15d, %esi
+    xor %edi, %edi
+    xor %edx, %edx
+    mov $4, %ecx
+    call sys_pci_read
+    or $0x0005, %eax
+    mov %eax, %r10d
+    mov %r15d, %esi
+    xor %edi, %edi
+    xor %edx, %edx
+    mov $4, %ecx
+    mov %r10, %r8
+    call sys_pci_write
+
+    /* 读 BAR0 */
+    mov %r15d, %esi
+    xor %edi, %edi
+    xor %edx, %edx
+    mov $0x10, %ecx
+    call sys_pci_read
+    and $0xFFF0, %eax
+    test %eax, %eax
+    jz 3f
+    ret
+2:
+    inc %r15d
+    cmp $32, %r15d
+    jb 1b
+    xor %eax, %eax
+    ret
+3:
+    xor %eax, %eax
+    ret
+
+/* =========================================================================
+ * 端口 I/O 薄壳: edi=port, esi=value(写)
+ * ======================================================================= */
+sys_inb:
+    mov $1, %edx
+    jmp sys_io_read
+
+sys_inw:
+    mov $2, %edx
+    jmp sys_io_read
+
+sys_inl:
+    mov $4, %edx
+/* 内核约定: rdi=令牌 rsi=port rdx=size (读) */
+sys_io_read:
+    mov %edi, %esi
+    mov $SYS_IO_READ, %eax
+    jmp sys_io_call
+
+sys_outb:
+    mov $1, %edx
+    jmp sys_io_write
+
+sys_outw:
+    mov $2, %edx
+    jmp sys_io_write
+
+sys_outl:
+    mov $4, %edx
+sys_io_write:
+    mov %rsi, %r10
+    mov $SYS_IO_WRITE, %eax
+sys_io_call:
+    mov $1, %edi              /* I/O 硬件能力句柄 */
+    int $0x80
+    ret
+
+/* =========================================================================
+ * PCI 配置空间薄壳
+ *   sys_pci_read:  edi=bus esi=slot edx=func ecx=off → eax
+ *   sys_pci_write: edi=bus esi=slot edx=func ecx=off r8d=value
+ * ======================================================================= */
+/* 内核约定: rdi=令牌 rsi=bus rdx=slot r10=func r8=off (r9=写值) */
+/* 我的封装: edi=bus esi=slot edx=func ecx=off
+ * 内核约定: rdi=令牌 rsi=bus rdx=slot r10=func r8=off (r9=写值) */
+sys_pci_read:
+    mov %rsi, %r11
+    mov %rdx, %r10
+    mov %rcx, %r8
+    mov %rdi, %rsi
+    mov %r11, %rdx
+    mov $SYS_PCI_READ, %eax
+    jmp sys_pci_call
+
+sys_pci_write:
+    mov %rsi, %r11
+    mov %rdx, %r10
+    mov %rcx, %r8
+    mov %rdi, %rsi
+    mov %r11, %rdx
+    mov $SYS_PCI_WRITE, %eax
+sys_pci_call:
+    mov $1, %edi              /* I/O 硬件能力句柄 */
+    int $0x80
+    ret
+
+/* =========================================================================
+ * nic_recv — 轮询接收环, 返回 eax=帧长(不含 CRC), 无帧返回 0
+ * ======================================================================= */
+nic_recv:
+    mov L_io_base(%rip), %r12d
+
+    /* cbr = inw(CBR) */
+    mov %r12d, %edi
+    add $RTL_CBR, %edi
+    call sys_inw
+    mov %ax, %r13w              /* r13w = cbr */
+
+    /* 内部读指针 = (inw(CAPR) + 16) & 0x1FFF */
+    mov %r12d, %edi
+    add $RTL_CAPR, %edi
+    call sys_inw
+    movzwl %ax, %r14d
+    add $RTL_CAPR_OFF, %r14d
+    and $0x1FFF, %r14d          /* r14d = 读指针 */
+
+    cmp %r13w, %r14w
+    je L_recv_none
+
+    /* pkt = rx_virt + 读指针 */
+    mov L_rx_virt(%rip), %r15
+    mov %r14d, %eax
+    add %rax, %r15
+
+    movzwl (%r15), %r8d         /* status */
+    test $1, %r8d
+    jz L_recv_skip
+
+    movzwl 2(%r15), %r9d        /* plen = size+4 */
+    cmp $64, %r9d
+    jb L_recv_skip
+    cmp $1518, %r9d
+    ja L_recv_skip
+
+    sub $4, %r9d                /* 去掉 CRC */
+    cmp $FRAME_MAX, %r9d
+    jbe 1f
+    mov $FRAME_MAX, %r9d
+1:
+    /* 拷到用户缓冲 */
+    mov L_buf(%rip), %rdi
+    lea 4(%r15), %rsi
+    mov %r9, %rcx
+    cld
+    rep movsb
+
+    call rx_advance
+    mov %r9d, %eax
+    ret
+
+L_recv_skip:
+    call rx_advance
+    xor %eax, %eax
+    ret
+
+L_recv_none:
+    xor %eax, %eax
+    ret
+
+/* rx_advance — 推进接收环读指针并回写 CAPR */
+rx_advance:
+    mov L_io_base(%rip), %r12d
+    mov L_rx_virt(%rip), %r15
+    movzwl 2(%r15), %ecx
+    add $3, %ecx
+    and $~3, %ecx
+    add $RTL_RXHDR, %ecx
+    movzwl %r14w, %eax
+    add %ecx, %eax
+    and $0x1FFF, %eax
+    mov %ax, %r14w
+    sub $RTL_CAPR_OFF, %ax
+    and $0x1FFF, %ax
+    mov %r12d, %edi
+    add $RTL_CAPR, %edi
+    mov %ax, %si
+    call sys_outw
+    ret
+
+/* =========================================================================
+ * frame_forward — 把缓冲里的帧拆成 48 字节 IPC 消息发往帧通道
+ *   ecx = 帧总长
+ *   消息格式（规范 4.2）：
+ *     u8 kind(1=起始片 2=后续片) u8 flags(bit0=最后片)
+ *     u16 len(1..44) u8 data[44]
+ * ======================================================================= */
+frame_forward:
+    mov %ecx, %edx              /* 总长 */
+    mov L_buf(%rip), %rsi       /* 源 */
+    mov L_msgbuf(%rip), %rdi    /* 消息区 */
+    xor %r8d, %r8d              /* 已发字节 */
+
+1:
+    /* 本片长度 = min(44, 剩余) */
+    mov %edx, %ecx
+    sub %r8d, %ecx
+    cmp $44, %ecx
+    jbe 2f
+    mov $44, %ecx
+2:
+    mov L_msgbuf(%rip), %rdi
+    cmp $44, %ecx
+    jne 3f
+    movb $1, (%rdi)             /* kind = 起始片 */
+    jmp 4f
+3:
+    movb $2, (%rdi)             /* kind = 后续片 */
+4:
+    movb $0, 1(%rdi)
+    mov %ecx, %eax
+    mov %ax, 2(%rdi)
+
+    /* data */
+    lea L_msgbuf(%rip), %rdi
+    add $4, %rdi
+    mov %rsi, %rax
+    add %r8, %rax
+    mov %ecx, %ecx
+    cld
+    rep movsb
+
+    /* 末片: flags bit0 = 1 */
+    mov L_msgbuf(%rip), %rdi
+    mov %r8d, %r10d
+    mov %ecx, %r11d
+    add %r11d, %r10d
+    cmp %edx, %r10d
+    jne 5f
+    movb $1, 1(%rdi)
+5:
+    /* SYS_IPC_SEND(4): rdi=端点令牌 rsi=消息 rdx=48 */
+    mov -16(%rbp), %edi
+    lea L_msgbuf(%rip), %rsi
+    mov $48, %edx
+    mov $SYS_IPC_SEND, %eax
+    int $0x80
+    cmp $-1, %rax
+    je L_fw_retry
+
+    add %ecx, %r8d
+    cmp %edx, %r8d
+    jb 1b
+    ret
+
+L_fw_retry:
+    mov $SYS_YIELD, %eax
+    int $0x80
+    jmp 1b
+
+/* =========================================================================
+ * 数据段
+ * ======================================================================= */
+    .section .data
+    .align 8
+L_io_base:   .long 0
+L_dmaout:    .quad 0, 0
+L_rx_virt:   .quad 0
+L_tx_phys:   .quad 0
+L_tx_virt:   .quad 0
+L_buf:       .quad 0
+L_msgbuf:    .quad 0
+
+L_mac:       .space 6
+L_brk_base:  .quad 0     /* 内核写: 用户态堆基址 */
+L_msg_ok:    .ascii "NETDRV READY"
+L_msg_ok_len = . - L_msg_ok
+L_msg_fail:  .ascii "NETDRV FAIL"
+L_msg_fail_len = . - L_msg_fail
+L_msg_noTok: .ascii "NETDRV NO TOKEN"
+L_msg_noTok_len = . - L_msg_noTok
+L_msg_noNic: .ascii "NETDRV NO NIC"
+L_msg_noNic_len = . - L_msg_noNic
+L_msg_noBrk: .ascii "NETDRV NO BRK"
+L_msg_noBrk_len = . - L_msg_noBrk
+    .section .netdrv_tokens,"a"
+    .align 8
+
+    .section .rodata
+
+    .section .note.GNU-stack,"",@progbits
