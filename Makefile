@@ -30,7 +30,7 @@ endif
 CFLAGS = $(TARGETFLAG) -m64 -mcmodel=large -ffreestanding -fno-pie -fno-stack-protector -nostdlib -isystem . -Wall -Wextra -O0
 ASM = nasm
 ASMFLAGS = -f elf64
-OBJCOPY = objcopy
+OBJCOPY ?= objcopy
 
 OBJS = kernel.o filesystem.mod.o mouse.mod.o desktop.mod.o png.mod.o font.o cpu.o idt.o interrupt.o pic.o console.o isr.o usermode.o vmo.o kbdrv.o capacct.o sysinfo.o spinlock.o ata.o ioport.o
 
@@ -44,9 +44,10 @@ RUSTC ?= rustc
 RUST_OK := $(shell command -v rustc >/dev/null 2>&1 && echo yes)
 ifeq ($(RUST_OK),yes)
 OBJS += rust_kernel.o
-rust_kernel.o: rust_kernel.rs frame.rs kmem.rs vma.rs pagetable.rs vmboot.rs aspace.rs capability.rs ipc.rs task.rs syscall.rs userland.rs userland2.rs userland3.rs userland4.rs userland5.rs tmpfs.rs elf.rs translator.rs elfprog.rs uapp/hello.bin uapp/argv.bin uapp/probe.bin uapp/probe_blk.bin uapp/probe_tok.bin uapp/probe_wr.bin uapp/probe_rw.bin
+rust_kernel.o: rust_kernel.rs frame.rs kmem.rs vma.rs pagetable.rs vmboot.rs aspace.rs capability.rs ipc.rs task.rs syscall.rs ioport.rs userland.rs userland2.rs userland3.rs userland4.rs userland5.rs tmpfs.rs elf.rs translator.rs elfprog.rs netdrv/netdrv.bin uapp/hello.bin uapp/argv.bin uapp/probe.bin uapp/probe_blk.bin uapp/probe_tok.bin uapp/probe_wr.bin uapp/probe_rw.bin
 	$(RUSTC) --crate-type lib --target x86_64-unknown-none --edition 2021 \
-	    -C opt-level=2 --emit=obj -o $@ $<
+	    -C opt-level=2 -C relocation-model=static \
+	    --emit=obj -o $@ $<
 else
 $(info [test] 未检测到 rustc，跳过 Rust 对象（安装 rustup 后自动启用）)
 endif
@@ -106,6 +107,10 @@ ata.o: ata.S
 # AT&T 语法 (GAS): 32 位端口 I/O 原语
 ioport.o: ioport.S
 	$(CC) $(CFLAGS) -c ioport.S -o $@
+
+# 用户态网卡驱动服务 (AT&T 汇编): 平坦二进制, 网络规范 §8 装到 0x400000
+netdrv/netdrv.bin: netdrv/netdrv.S
+	$(MAKE) -C netdrv
 
 # ── test 分支新增：ring3 用户程序 (NASM -f bin 裸二进制, 经 include_bytes 进内核) ──
 uapp/hello.bin: uapp/hello.asm

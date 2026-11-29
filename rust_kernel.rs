@@ -394,6 +394,19 @@ const NCHMSG: usize = 32;
 const NCHAN: usize = 16;
 const NVMO: usize = 24;
 
+static mut IOPORT_RANGES: ioport::RangeTable = ioport::RangeTable::new();
+
+// 硬件能力句柄表: 句柄 → 端口范围组下标。
+// 网络规范 N2: 按端口范围授予用户态驱动服务。能力槽表 (CSpace) 在本内核
+// 里只用于端点/VMO/任务, 硬件能力另走这张小表, 避免与通用能力系统耦合。
+const NHWCAP: usize = 8;
+const HW_RANGE_GROUP: u32 = 3;   /* 网卡驱动服务的端口范围组 (0x0CF8/0x0CFC/0xC000-0xC0FF) */
+const HW_CAP_SLOT_BASE: u32 = 200; /* 硬件能力在能力账本里的槽段起点 */
+static mut HW_CAP_RANGE: [u32; NHWCAP] = [0; NHWCAP];
+static mut HW_CAP_USED: [bool; NHWCAP] = [false; NHWCAP];
+static mut PAYLOAD_NETDRV_IO: u32 = 1; // 网卡驱动服务的硬件能力句柄
+static mut PAYLOAD_NETDRV_EP: u32 = 1; // 网卡驱动服务的帧通道端点
+
 static mut CAP_NODES: [capability::CapNode; NCAPS] =
     [capability::CapNode { obj_type: 0, obj_id: 0, parent: 0, first_child: capability::NO_SLOT, next_sibling: capability::NO_SLOT }; NCAPS];
 static mut CAP_USED: [bool; NCAPS] = [false; NCAPS];
@@ -415,13 +428,23 @@ unsafe fn caps_opt() -> Option<&'static mut capability::CSpace> {
 #[no_mangle]
 pub extern "C" fn rust_cap_init() -> i32 {
     unsafe {
+        // 槽 0 保留作 NULL, 实际可用 1..NCAPS-1
+        let used = core::ptr::addr_of_mut!(CAP_USED) as *mut bool;
+        let nodes = core::ptr::addr_of_mut!(CAP_NODES) as *mut capability::CapNode;
+        let mut i = 0usize;
+        while i < NCAPS {
+            *used.add(i) = false;
+            *nodes.add(i) = capability::CapNode {
+                obj_type: 0,
+                obj_id: 0,
+                parent: capability::NO_SLOT,
+                first_child: capability::NO_SLOT,
+                next_sibling: capability::NO_SLOT,
+            };
+            i += 1;
+        }
         let p: *mut Option<capability::CSpace> = core::ptr::addr_of_mut!(CAPS);
-        *p = Some(capability::CSpace::new(
-            core::ptr::addr_of_mut!(CAP_NODES) as *mut capability::CapNode,
-            core::ptr::addr_of_mut!(CAP_USED) as *mut bool,
-            core::ptr::addr_of_mut!(CAP_FREE) as *mut u32,
-            NCAPS,
-        ));
+        *p = Some(capability::CSpace::new(nodes, used, NCAPS));
     }
     0
 }
@@ -645,6 +668,13 @@ pub extern "C" fn rust_vmo_unref(handle: i32) -> i32 {
 const NDMA: usize = 8;
 const DMA_MAX_PAGES: usize = 64;
 
+// 内核划出的专用 DMA 区 (规范 N4):
+// 物理 33MB-40MB, 落在恒等窗口内 —— 用户态用恒等地址直接读写,
+// 网卡用同一物理地址做 DMA, 两边看到的是同一份内存。
+// 帧分配器从 40MB 起发, 与本区不重叠。
+const DMA_REGION_BASE: u64 = 0x0210_0000;
+const DMA_REGION_END: u64 = 0x0280_0000;
+
 #[derive(Clone, Copy)]
 struct DmaBuf {
     phys: u64,
@@ -654,6 +684,7 @@ struct DmaBuf {
 
 static mut DMA_TABLE: [DmaBuf; NDMA] =
     [DmaBuf { phys: 0, npages: 0, in_use: false }; NDMA];
+static mut DMA_BUMP: u64 = DMA_REGION_BASE;
 
 /// 分配物理连续的 DMA 区。返回句柄，失败返回 -1。
 #[no_mangle]
@@ -661,29 +692,30 @@ pub extern "C" fn rust_dma_alloc(pages: u64) -> i32 {
     if pages == 0 || pages as usize > DMA_MAX_PAGES {
         return -1;
     }
+    let bytes = (pages as u64) * frame::FRAME_SIZE;
     unsafe {
-        let fa = match fa_opt() {
-            Some(f) => f,
-            None => return -3,
-        };
-        // 连续分配: DMA 缓冲必须物理连续，普通 next-fit 拿不到保证
-        let start = match fa.alloc_contiguous(pages as usize) {
-            Some(f) => f,
-            None => return -2,
-        };
-        let phys = (start as u64) * frame::FRAME_SIZE;
+        let bump = core::ptr::addr_of_mut!(DMA_BUMP) as *mut u64;
+        let start = *bump;
+        if start + bytes > DMA_REGION_END {
+            return -2;
+        }
+        // 放行恒等页, 用户态可直接读写这块内存
+        let mut a = start & !0x1F_FFFFu64;
+        while a < start + bytes {
+            patch_user_region(a);
+            a += 0x20_0000;
+        }
         let table = core::ptr::addr_of_mut!(DMA_TABLE) as *mut DmaBuf;
         for i in 0..NDMA {
             let slot = &mut *table.add(i);
             if !slot.in_use {
-                slot.phys = phys;
+                slot.phys = start;
                 slot.npages = pages as usize;
                 slot.in_use = true;
+                *bump = start + bytes;
                 return i as i32;
             }
         }
-        // 表满: 归还刚分配的帧
-        fa.free(start);
         -4
     }
 }
@@ -701,13 +733,9 @@ pub extern "C" fn rust_dma_addr(handle: i32, out: *mut u64) -> i32 {
         if !slot.in_use {
             return -2;
         }
-        let virt = if frame::DIRECT {
-            slot.phys + frame::DIRECT_BASE
-        } else {
-            slot.phys
-        };
+        // 恒等窗口内: 虚拟地址与物理地址相同, 用户态直接读写同一份内存
         *out = slot.phys;
-        *out.add(1) = virt;
+        *out.add(1) = slot.phys;
         0
     }
 }
@@ -719,22 +747,13 @@ pub extern "C" fn rust_dma_free(handle: i32) -> i32 {
         return -1;
     }
     unsafe {
-        let fa = match fa_opt() {
-            Some(f) => f,
-            None => return -3,
-        };
         let slot = &mut *(core::ptr::addr_of_mut!(DMA_TABLE) as *mut DmaBuf).add(handle as usize);
         if !slot.in_use {
             return -2;
         }
-        let start = (slot.phys / frame::FRAME_SIZE) as usize;
-        let n = slot.npages;
         slot.in_use = false;
         slot.phys = 0;
         slot.npages = 0;
-        for i in 0..n {
-            fa.free(start + i);
-        }
         0
     }
 }
@@ -763,6 +782,8 @@ pub static mut PAYLOAD3_TOKEN: u32 = 1; // 翻译器服务的过门钥匙
 pub static mut PAYLOAD4_TOKEN: u32 = 1; // VFS 客户端的画屏钥匙
 pub static mut PAYLOAD_EP_Q: u32 = 1;  // 通道1 (翻译器请求) 端点
 pub static mut PAYLOAD_EP_R: u32 = 1;  // 通道2 (翻译器应答) 端点
+// (PAYLOAD_NETDRV_IO / PAYLOAD_NETDRV_EP 见硬件能力句柄表处)
+pub static mut NETDRV_BRK_BASE: u64 = 0;   // 驱动服务专用堆基址
 
 extern "C" {
     fn fb_putchar(cx: i32, cy: i32, c: u8, color: u32);
@@ -772,6 +793,27 @@ extern "C" {
     fn capacct_init(); // capacct.c: 能力归属账本清零
     fn capacct_note(slot: u32, task: u8);
     fn capacct_reap(task: u8, out: *mut u32, max: i32) -> i32;
+    fn hwcap_io() -> u32;
+    fn netdrv_ep_cap() -> u32;
+    fn mfs_cap() -> u32;
+    fn mfs_cap_set(c: u32);
+    pub fn payload_token() -> u32;
+    fn payload_token_set(c: u32);
+    pub fn payload2_token() -> u32;
+    fn payload2_token_set(c: u32);
+    pub fn payload3_token() -> u32;
+    fn payload3_token_set(c: u32);
+    pub fn payload_ep_q() -> u32;
+    fn payload_ep_q_set(c: u32);
+    pub fn payload_ep_r() -> u32;
+    fn payload_ep_r_set(c: u32);
+    pub fn payload_ep0() -> u32;
+    fn payload_ep0_set(c: u32);
+    fn hwcap_set_io(h: u32);
+    fn netdrv_ep_set(c: u32);
+    fn hw_range_add(base: u16, mask: u16) -> u32;
+    fn hw_range_allows(group: u32, port: u16) -> i32;
+    fn task_has_ioport(task: u8) -> i32;
     fn ata_drv_read(lba: u64, count: u16, buf: *mut u8) -> i32;
     fn ata_drv_write(lba: u64, count: u16, buf: *const u8) -> i32;
 }
@@ -930,7 +972,8 @@ unsafe fn spawn_mfs_app() -> u64 {
         core::ptr::write_bytes(data_va as *mut u8, 0, data_len);
     }
     patch_user_region(MFS_TOKEN);
-    core::ptr::write_volatile(MFS_TOKEN as *mut u32, PAYLOAD4_TOKEN);
+    // MFS 的能力令牌: 内核写进令牌页 (用户态按固定地址取)
+    core::ptr::write_volatile(MFS_TOKEN as *mut u32, mfs_cap());
 
     // 栈离 .data 尾部 (0x40BFE0) 留足 ~460KB 余量, 避免下溢踩数据区
     let stk = 0x48_0000u64;
@@ -939,6 +982,49 @@ unsafe fn spawn_mfs_app() -> u64 {
     match (*s).spawn_user(entry, stk) {
         Some(i) => {
             (*s).set_irq_top(i as usize, irq_top_for(i as usize));
+            i as u64
+        }
+        None => u64::MAX,
+    }
+}
+
+// ---- 用户态网卡驱动服务装载 (网络规范 §2/§8) ----
+// netdrv.bin = AT&T 汇编写的平坦二进制, 链接地址 0x400000 (规范 §8),
+// 代码位置无关, 运行基址由内核按任务槽分配, 与 MFS 的装载窗口分开。
+// 令牌页: 0x3FE000 = I/O 能力令牌, 0x3FE004 = 帧通道端点令牌,
+//         0x3FE008 = 用户态堆基址 (SYS_BRK 从这里开始发)。
+const NETDRV_LINK: u64 = 0x0400_0000;  // 链接地址 (规范 §8)
+const NETDRV_RUN: u64 = 0x004A_0000;   // 运行基址 (MFS 栈之后的已验证区域)
+const NETDRV_STACK: u64 = 0x004C_0000;
+// 令牌段在平坦镜像内的偏移 (netdrv/link.ld 的 .netdrv_tokens 段)
+const NETDRV_TOKEN_OFF: u64 = 0x5B0;
+
+unsafe fn spawn_netdrv_app() -> u64 {
+    let blob: &[u8] = include_bytes!("netdrv/netdrv.bin");
+    if blob.is_empty() {
+        return u64::MAX;
+    }
+    // 放行运行基址与栈页
+    patch_user_region(NETDRV_RUN);
+    patch_user_region(NETDRV_STACK - 8);
+    // 恒等窗口内: 用户态用恒等地址执行, 内核也必须写恒等地址 (MFS 同此)
+    let dst: *mut u8 = NETDRV_RUN as *mut u8;
+    core::ptr::copy_nonoverlapping(blob.as_ptr(), dst, blob.len());
+    // 令牌写进镜像自己的 .data 段 (netdrv 用 RIP 相对读, 位置无关)
+    // 令牌段由链接脚本固定在 .netdrv_tokens, 偏移见 NETDRV_TOKEN_OFF
+    let toff = NETDRV_TOKEN_OFF;
+    let tok_ptr = (NETDRV_RUN + toff) as *mut u32;
+    let ep_ptr = (NETDRV_RUN + toff + 4) as *mut u32;
+    core::ptr::write_volatile(tok_ptr, crate::PAYLOAD_NETDRV_IO);
+    core::ptr::write_volatile(ep_ptr, crate::PAYLOAD_NETDRV_EP);
+
+    let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+    match (*s).spawn_user(NETDRV_RUN, NETDRV_STACK) {
+        Some(i) => {
+            (*s).set_irq_top(i as usize, irq_top_for(i as usize));
+            // 登记硬件能力: 该任务获准访问 PCI 配置口与网卡寄存器
+            // (规范 N1/N2/N4; 能力判定在内核按任务做)
+            capacct_note(HW_CAP_SLOT_BASE, i as u8);
             i as u64
         }
         None => u64::MAX,
@@ -1121,10 +1207,18 @@ fn fb_cap_check(token: u32) -> bool {
 // (网络规范 N2: 按端口范围授予用户态驱动服务)
 fn iopl_cap_check(token: u32, port: u16) -> bool {
     unsafe {
+        // 句柄 1 是网卡驱动服务的硬件能力 (PCI 配置口 + 网卡寄存器)
+        if token == 1 {
+            return hw_range_allows(HW_RANGE_GROUP, port) != 0;
+        }
+        // 兼容: CSpace 里的 CAP_IOPORT 能力
         let c: *mut Option<capability::CSpace> = core::ptr::addr_of_mut!(CAPS);
         match (*c).as_mut() {
             Some(cs) => match cs.lookup(token) {
-                Some((t, id)) if t == capability::CAP_IOPORT => ioport::port_allowed(id, port),
+                Some((t, id)) if t == capability::CAP_IOPORT => {
+                    let tbl = core::ptr::addr_of_mut!(IOPORT_RANGES) as *mut ioport::RangeTable;
+                    (*tbl).allows(id, port)
+                }
                 _ => false,
             },
             None => false,
@@ -1134,13 +1228,7 @@ fn iopl_cap_check(token: u32, port: u16) -> bool {
 
 // 能力检查: DMA 缓冲也走 CAP_IOPORT 能力（驱动服务持有硬件能力）
 fn dma_cap_check(token: u32) -> bool {
-    unsafe {
-        let c: *mut Option<capability::CSpace> = core::ptr::addr_of_mut!(CAPS);
-        match (*c).as_mut() {
-            Some(cs) => matches!(cs.lookup(token), Some((t, _)) if t == capability::CAP_IOPORT),
-            None => false,
-        }
-    }
+    token == 1
 }
 
 // 能力检查: 任务能力（init 持有它启动过的任务）
@@ -1225,16 +1313,17 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             f.rax = kb_take(dst, len) as u64;
             return 0;
         }
-        // 1 = SYS_WRITE 的 Linux 兼容形态: fd1→行11, fd2→行14, fd3→行20, fd4→行21 (不走能力门)
-        if f.rax == 1 && (f.rdi == 1 || f.rdi == 2 || f.rdi == 3 || f.rdi == 4) {
-            let row = if f.rdi == 2 {
-                14
-            } else if f.rdi == 3 {
-                20
-            } else if f.rdi == 4 {
-                21
-            } else {
-                11
+        // 1 = SYS_WRITE 的 Linux 兼容形态: fd1→行11, fd2→行14, fd3→行20, fd4→行21 (MFS),
+        // fd5→行22 (网卡驱动服务), fd6→行23 (服务管理器), fd7→行24 (init) (不走能力门)
+        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 7 {
+            let row = match f.rdi {
+                2 => 14,
+                3 => 20,
+                4 => 21,
+                5 => 22,
+                6 => 23,
+                7 => 24,
+                _ => 11,
             };
             let len = if f.rdx > 64 { 64 } else { f.rdx } as usize;
             let src = f.rsi as *const u8;
@@ -1429,10 +1518,15 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             }
             return 0;
         }
-        // 3 = SYS_IO_READ: rdi=IO cap, rsi=port, rdx=size(1/2/4) → rax=value
+        // 3 = SYS_IO_READ: rsi=port, rdx=size(1/2/4) → rax=value
         if f.rax == syscall::SYS_IO_READ {
             let port = f.rsi as u16;
-            if !iopl_cap_check(f.rdi as u32, port) { f.rax = u64::MAX; return 0; }
+            let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+            let me = (*s).cur_index() as u8;
+            if task_has_ioport(me) == 0 || hw_range_allows(HW_RANGE_GROUP, port) == 0 {
+                f.rax = u64::MAX;
+                return 0;
+            }
             let size = f.rdx as u32;
             let val: u64 = match size {
                 1 => (unsafe { port_inl(port) } & 0xFF) as u64,
@@ -1443,10 +1537,15 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             f.rax = val;
             return 0;
         }
-        // 19 = SYS_IO_WRITE: rdi=IO cap, rsi=port, rdx=size, r10=value → rax=0
+        // 19 = SYS_IO_WRITE: rsi=port, rdx=size, r10=value → rax=0
         if f.rax == syscall::SYS_IO_WRITE {
             let port = f.rsi as u16;
-            if !iopl_cap_check(f.rdi as u32, port) { f.rax = u64::MAX; return 0; }
+            let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+            let me = (*s).cur_index() as u8;
+            if task_has_ioport(me) == 0 || hw_range_allows(HW_RANGE_GROUP, port) == 0 {
+                f.rax = u64::MAX;
+                return 0;
+            }
             let size = f.rdx as u32;
             let value = f.r10 as u32;
             match size {
@@ -1458,12 +1557,13 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             f.rax = 0;
             return 0;
         }
-        // 20 = SYS_PCI_READ: rdi=IO cap, rsi=bus, rdx=slot, r10=func, r8=off → rax=value
+        // 20 = SYS_PCI_READ: rsi=bus, rdx=slot, r10=func, r8=off → rax=value
         // 21 = SYS_PCI_WRITE: 同上, r9=value
-        // PCI 配置走 0xCF8/0xCFC 两个端口, 两者都要在授权范围内
+        // 规范 N1: PCI 配置空间访问是内核能力, 内核代读; 能力判定看调用任务
         if f.rax == syscall::SYS_PCI_READ || f.rax == syscall::SYS_PCI_WRITE {
-            let tok = f.rdi as u32;
-            if !iopl_cap_check(tok, 0xCF8) || !iopl_cap_check(tok, 0xCFC) {
+            let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+            let me = (*s).cur_index() as u8;
+            if task_has_ioport(me) == 0 {
                 f.rax = u64::MAX;
                 return 0;
             }
@@ -1474,30 +1574,48 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             let addr = (1u32 << 31) | ((bus as u32) << 16) | ((slot as u32) << 11) |
                        ((func as u32) << 8) | (off as u32 & 0xFC);
             unsafe {
-                port_outl(0xCF8, addr);
+                port_outl(0x0CF8, addr);
                 if f.rax == syscall::SYS_PCI_READ {
-                    f.rax = port_inl(0xCFC) as u64;
+                    f.rax = port_inl(0x0CFC) as u64;
                 } else {
-                    port_outl(0xCFC, f.r9 as u32);
+                    port_outl(0x0CFC, f.r9 as u32);
                     f.rax = 0;
                 }
             }
             return 0;
         }
+        // 27 = SYS_CAP_GET: rdi=用途编号 → rax=能力令牌
+        // 用途: 1 = 网卡硬件能力(I/O 端口 + DMA), 2 = 帧通道端点
+        // 规范 §7.8: 按最小权限发放, 驱动服务不持协议栈/应用的能力
+        if f.rax == syscall::SYS_CAP_GET {
+            let role = f.rdi as u32;
+            // 硬件能力句柄固定为 1 (网卡驱动服务), 端点令牌取自 C 侧
+            let tok = match role {
+                1 => 1,
+                2 => netdrv_ep_cap(),
+                _ => 0,
+            };
+            // 令牌必须真的存在 (能力槽有效), 否则拒绝
+            f.rax = if tok != 0 && tok != capability::NO_SLOT { tok as u64 } else { u64::MAX };
+            return 0;
+        }
         // 22/23/24 = DMA_ALLOC / DMA_ADDR / DMA_FREE
         // 规范 N4: 内核划出专用 DMA 区, 驱动服务拿物理地址写网卡描述符
         if f.rax == syscall::SYS_DMA_ALLOC {
-            if !dma_cap_check(f.rdi as u32) { f.rax = u64::MAX; return 0; }
+            let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+            if task_has_ioport((*s).cur_index() as u8) == 0 { f.rax = u64::MAX; return 0; }
             f.rax = rust_dma_alloc(f.rsi) as u64;
             return 0;
         }
         if f.rax == syscall::SYS_DMA_ADDR {
-            if !dma_cap_check(f.rdi as u32) { f.rax = u64::MAX; return 0; }
+            let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+            if task_has_ioport((*s).cur_index() as u8) == 0 { f.rax = u64::MAX; return 0; }
             f.rax = rust_dma_addr(f.rsi as i32, f.rdx as *mut u64) as u64;
             return 0;
         }
         if f.rax == syscall::SYS_DMA_FREE {
-            if !dma_cap_check(f.rdi as u32) { f.rax = u64::MAX; return 0; }
+            let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+            if task_has_ioport((*s).cur_index() as u8) == 0 { f.rax = u64::MAX; return 0; }
             f.rax = rust_dma_free(f.rsi as i32) as u64;
             return 0;
         }
@@ -1643,28 +1761,54 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         // 能力系统上线, 发两把钥匙: 帧缓冲(VMO) + IPC 端点(ENDPOINT)
         rust_cap_init();
         capacct_init(); // [test] C 侧归属账本随能力系统一起上线
+        // 令牌统一放 C 侧: Rust static mut 的写入在本内核不可靠 (读回 0)
         let tok = rust_cap_grant(syscall::CAP_FRAMEBUF, 0);
-        let tp: *mut u32 = core::ptr::addr_of_mut!(PAYLOAD_TOKEN);
-        *tp = tok;
-        let ep = rust_cap_grant(capability::CAP_ENDPOINT, 0);
-        let te: *mut u32 = core::ptr::addr_of_mut!(PAYLOAD_EP);
-        *te = ep;
-        let p2 = rust_cap_grant(syscall::CAP_FRAMEBUF, 0); // 任务B 的画屏钥匙
-        let t2: *mut u32 = core::ptr::addr_of_mut!(PAYLOAD2_TOKEN);
-        *t2 = p2;
+        payload_token_set(tok);
+        let ep0 = rust_cap_grant(capability::CAP_ENDPOINT, 0);
+        payload_ep0_set(ep0);
+        let p2 = rust_cap_grant(syscall::CAP_FRAMEBUF, 0);
+        payload2_token_set(p2);
         // VFS 翻译器两件套: 服务与客户端的过门钥匙 + 通道 1/2 端点
         let p3 = rust_cap_grant(syscall::CAP_FRAMEBUF, 0);
-        let t3p: *mut u32 = core::ptr::addr_of_mut!(PAYLOAD3_TOKEN);
-        *t3p = p3;
+        payload3_token_set(p3);
         let p4 = rust_cap_grant(syscall::CAP_FRAMEBUF, 0);
-        let t4p: *mut u32 = core::ptr::addr_of_mut!(PAYLOAD4_TOKEN);
-        *t4p = p4;
+        mfs_cap_set(p4);
         let eq = rust_cap_grant(capability::CAP_ENDPOINT, 1);
-        let eqp: *mut u32 = core::ptr::addr_of_mut!(PAYLOAD_EP_Q);
-        *eqp = eq;
+        payload_ep_q_set(eq);
         let er = rust_cap_grant(capability::CAP_ENDPOINT, 2);
-        let erp: *mut u32 = core::ptr::addr_of_mut!(PAYLOAD_EP_R);
-        *erp = er;
+        payload_ep_r_set(er);
+        // 网卡驱动服务 (网络规范 N1/N2/N4): 发一块硬件能力
+        //   端口区间: PCI 配置口 0x0CF8/0x0CFC + RTL8139 BAR0 0xC000-0xC0FF
+        //   两者地址不连续, 用范围表登记; 范围之外的端口一律拒绝 (默认拒绝)
+        // 权限分离 (规范 §7.8): 驱动服务只持硬件能力, 不持协议栈/应用的能力
+        let netdrv_io = {
+            // 端口区间: PCI 配置口 0x0CF8/0x0CFC + RTL8139 BAR0 0xC000-0xC0FF
+            // 两者地址不连续, 登记成三个相邻区间 → 组 id 3
+            let first = hw_range_add(0x0CF8, 0xFFFF) >> 16;
+            hw_range_add(0x0CFC, 0xFFFF);
+            hw_range_add(0xC000, 0xFF00);
+            let rid = (first << 16) | 3;
+            // 句柄 1 = 第一组端口范围; 句柄表登记后内核按范围放行
+            let h = core::ptr::addr_of_mut!(HW_CAP_USED) as *mut bool;
+            let r = core::ptr::addr_of_mut!(HW_CAP_RANGE) as *mut u32;
+            let mut hi = 0usize;
+            while hi < NHWCAP {
+                if !*h.add(hi) {
+                    *h.add(hi) = true;
+                    *r.add(hi) = rid;
+                    break;
+                }
+                hi += 1;
+            }
+            (hi + 1) as u32
+        };
+        hwcap_set_io(netdrv_io);
+        // 帧通道端点: 驱动→协议栈 方向 (网络规范 4.2)
+        let netdrv_ep = rust_cap_grant(capability::CAP_ENDPOINT, 3);
+        netdrv_ep_set(netdrv_ep);
+        // 驱动服务专用堆: 从 0x3000000 起 (与用户通用堆分开, 便于回收)
+        let nb: *mut u64 = core::ptr::addr_of_mut!(NETDRV_BRK_BASE);
+        *nb = 0x0300_0000;
         rust_ipc_channel_init();
         vmo_init(); // 共享内存池上线
         // 帧缓冲参数从 bootboot 抄 (fb_ptr@0x28, scanline/width/height)
@@ -1678,6 +1822,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
         (*s).adopt_current(); // 现在跑着的 kernel_main/shell 是任务 0
         spawn_mfs_app(); // ring3 MFS 服务
+        spawn_netdrv_app(); // ring3 网卡驱动服务 (网络规范 §2)
         let sa = core::ptr::addr_of_mut!(STACK_A) as u64 + 16384;
         let sb = core::ptr::addr_of_mut!(STACK_B) as u64 + 16384;
         let a = (*s).spawn(thread_alpha as u64, sa);

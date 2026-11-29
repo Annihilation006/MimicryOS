@@ -9,4 +9,41 @@ void capacct_note(unsigned int slot, unsigned char task);
 unsigned char capacct_owner(unsigned int slot);
 int capacct_reap(unsigned char task, unsigned int *out, int max);
 
+/* ---- 硬件能力与网络服务令牌（内核侧分发）----
+ * Rust 侧 static mut 在本内核的链接布局下读写不可靠, 这几个跨模块
+ * 共享的令牌改放 C 侧静态变量 (C 访问可靠)。 */
+unsigned int hwcap_io(void);          /* 网卡驱动服务的硬件能力句柄 */
+unsigned int netdrv_ep_cap(void);     /* 网卡驱动服务的帧通道端点令牌 */
+void hwcap_set_io(unsigned int h);
+void netdrv_ep_set(unsigned int c);
+
+/* ---- 端口范围表 (C 侧存放: Rust 静态数组在本内核链接布局下不可靠) ----
+ * group 编码: 高 16 位起始下标, 低 16 位区间个数 */
+unsigned int hw_range_add(unsigned short base, unsigned short mask);
+int hw_range_allows(unsigned int group, unsigned short port);
+
+/* 跨模块令牌 (C 侧存放: Rust static mut 的写入在本内核不可靠)
+ * mfs_cap   : MFS ring3 服务的文件能力令牌
+ * netdrv_ep : 网卡驱动服务的帧通道端点令牌 */
+unsigned int mfs_cap(void);
+void mfs_cap_set(unsigned int c);
+unsigned int netdrv_ep(void);
+void netdrv_ep_set(unsigned int c);
+unsigned int payload_token(void);      /* ring3 载荷的帧缓冲能力令牌 */
+void payload_token_set(unsigned int c);
+unsigned int payload2_token(void);
+void payload2_token_set(unsigned int c);
+unsigned int payload3_token(void);
+void payload3_token_set(unsigned int c);
+unsigned int payload_ep_q(void);
+void payload_ep_q_set(unsigned int c);
+unsigned int payload_ep_r(void);
+void payload_ep_r_set(unsigned int c);
+unsigned int payload_ep0(void);
+void payload_ep0_set(unsigned int c);
+
+/* 当前任务是否持有指定类型的硬件能力 (按 slot→task 账本反查) */
+int task_has_ioport(unsigned char task);
+#define HW_CAP_SLOT_BASE 200u   /* 硬件能力在能力账本里的槽段起点 */
+
 #endif

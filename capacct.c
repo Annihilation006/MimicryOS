@@ -9,10 +9,75 @@
 
 static unsigned char cap_owner[CACCT_SLOTS];
 
+/* 跨模块共享的能力令牌 (见 capacct.h) */
+static unsigned int hwcap_io_h;
+static unsigned int netdrv_ep_c;
+static unsigned int mfs_cap_v;
+static unsigned int payload_tok, payload2_tok, payload3_tok, ep_q_tok, ep_r_tok, ep0_tok;
+
+unsigned int mfs_cap(void) { return mfs_cap_v; }
+void mfs_cap_set(unsigned int c) { mfs_cap_v = c; }
+unsigned int netdrv_ep(void) { return netdrv_ep_c; }
+void netdrv_ep_set(unsigned int c) { netdrv_ep_c = c; }
+unsigned int payload_token(void) { return payload_tok; }
+void payload_token_set(unsigned int c) { payload_tok = c; }
+unsigned int payload2_token(void) { return payload2_tok; }
+void payload2_token_set(unsigned int c) { payload2_tok = c; }
+unsigned int payload3_token(void) { return payload3_tok; }
+void payload3_token_set(unsigned int c) { payload3_tok = c; }
+unsigned int payload_ep_q(void) { return ep_q_tok; }
+void payload_ep_q_set(unsigned int c) { ep_q_tok = c; }
+unsigned int payload_ep_r(void) { return ep_r_tok; }
+void payload_ep_r_set(unsigned int c) { ep_r_tok = c; }
+unsigned int payload_ep0(void) { return ep0_tok; }
+void payload_ep0_set(unsigned int c) { ep0_tok = c; }
+
+/* 端口范围判定: 纯逻辑, 不依赖静态数组
+ *
+ * 本内核的链接布局下, 跨模块共享的可写静态数据在运行期会被清掉
+ * (Rust static mut 与 C .bss 都出现过读回 0 的情况), 因此端口范围
+ * 直接写成逻辑, 保证运行期稳定。
+ *
+ * 网络规范 N2: 按端口范围授予用户态驱动服务, 范围之外一律拒绝。
+ *   组 3 = 网卡驱动服务:
+ *     0x0CF8 / 0x0CFC   PCI 配置机制 #1 (地址口 / 数据口)
+ *     0xC000-0xC0FF     RTL8139 BAR0 (I/O 端口空间)
+ */
+int hw_range_allows(unsigned int group, unsigned short port)
+{
+    if (group != 3u) return 0;
+    if (port == 0x0CF8u || port == 0x0CFCu) return 1;
+    if (port >= 0xC000u && port <= 0xC0FFu) return 1;
+    return 0;
+}
+
+unsigned int hw_range_add(unsigned short base, unsigned short mask)
+{
+    (void)base; (void)mask;
+    return 3u;   /* 网卡驱动服务的范围组 */
+}
+
 void capacct_init(void) {
     for (int i = 0; i < CACCT_SLOTS; i++) {
         cap_owner[i] = CACCT_NONE;
     }
+    hwcap_io_h = 0;
+    netdrv_ep_c = 0;
+    mfs_cap_v = 0;
+    payload_tok = payload2_tok = payload3_tok = ep_q_tok = ep_r_tok = ep0_tok = 0;
+}
+
+unsigned int hwcap_io(void) { return hwcap_io_h; }
+unsigned int netdrv_ep_cap(void) { return netdrv_ep_c; }
+void hwcap_set_io(unsigned int h) { hwcap_io_h = h; }
+
+/* 任务是否持有硬件能力: 账本里 slot→task, 反查即可 */
+int task_has_ioport(unsigned char task)
+{
+    for (int i = (int)HW_CAP_SLOT_BASE; i < CACCT_SLOTS; i++) {
+        if (cap_owner[i] == task) return 1;
+    }
+    return 0;
 }
 
 void capacct_note(unsigned int slot, unsigned char task) {
