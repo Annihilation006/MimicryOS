@@ -633,7 +633,7 @@ static mut SCHED: task::Scheduler = task::Scheduler::new();
 
 // 每任务一条独立中断栈 (TSS.RSP0 切换用): 槽位固定映射,
 // 运行期 late spawn (SYS_SPAWN / run 命令) 也能按槽补配
-static mut IRQ_STACKS: [[u8; 4096]; 14] = [[0; 4096]; 14];
+static mut IRQ_STACKS: [[u8; 4096]; task::TASK_SLOTS] = [[0; 4096]; task::TASK_SLOTS];
 
 unsafe fn irq_top_for(idx: usize) -> u64 {
     (core::ptr::addr_of_mut!(IRQ_STACKS) as u64) + ((idx as u64) + 1) * 4096
@@ -750,7 +750,7 @@ static mut FS: tmpfs::TmpFs = tmpfs::TmpFs::new();
 static mut SPAWN_DBG: u32 = 0; // 故障码: 6=解析 7=拷贝 8=槽满 0xFF=成功
 const SPAWN_VBASE: u64 = 0x0060_0000; // 6MB, 在帧分配器保留线以上
 // 装载窗口表: 窗口随任务槽绑定, 任务退出即回收复用 (NW 个 = 调度器容量)
-const NW: usize = 12;
+const NW: usize = task::SPAWN_SLOTS;
 static mut WINTAB: [usize; NW] = [usize::MAX; NW]; // 窗口 → 任务槽, MAX = 空闲
 
 // 用户态 bump 堆: 16MB 起, 到 32MB (MFS 的 DAT 表一次就要 ~4MB)

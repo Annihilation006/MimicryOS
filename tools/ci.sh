@@ -24,7 +24,10 @@ fi
 
 if [ "$FAIL" -eq 0 ]; then
     echo "-- [2/5] 内核混合构建 (C+asm+Rust) --"
-    make >/tmp/mim_make.log 2>&1 || FAIL=1
+    # 支持在非 x86_64 主机（如 aarch64）上通过环境变量指定交叉工具链；
+    # x86_64 上不设置时行为与原来完全相同。
+    make ${CC:+CC="$CC"} ${LD:+LD="$LD"} ${OBJCOPY:+OBJCOPY="$OBJCOPY"} \
+        >/tmp/mim_make.log 2>&1 || FAIL=1
     tail -2 /tmp/mim_make.log
     [ -f kernel.elf ] || FAIL=1
 fi
