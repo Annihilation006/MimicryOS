@@ -381,8 +381,10 @@ pub extern "C" fn rust_unmap_page(vaddr: u64) -> i32 {
 
 const NCAPS: usize = 256;
 const NCHMSG: usize = 32;
-const NCHAN: usize = 3; // 0=ipc服务 1=VFS翻译器请求 2=VFS翻译器应答
-const NVMO: usize = 8;
+// 规范 N5/N6：动态 IPC 端点与 VMO 扩容。
+// 0=ipc服务 1=VFS翻译器请求 2=VFS翻译器应答，其余供 init/服务/网络/包管理预留。
+const NCHAN: usize = 16;
+const NVMO: usize = 24;
 
 static mut CAP_NODES: [capability::CapNode; NCAPS] =
     [capability::CapNode { obj_type: 0, obj_id: 0, parent: 0, first_child: capability::NO_SLOT, next_sibling: capability::NO_SLOT }; NCAPS];
@@ -392,7 +394,7 @@ static mut CAPS: Option<capability::CSpace> = None;
 
 static mut CH_STORAGE: [[ipc::Message; NCHMSG]; NCHAN] =
     [[ipc::Message { cap: 0, len: 0, data: [0; ipc::MSG_PAYLOAD] }; NCHMSG]; NCHAN];
-static mut CHAN: [Option<ipc::Channel>; NCHAN] = [None, None, None];
+static mut CHAN: [Option<ipc::Channel>; NCHAN] = [const { None }; NCHAN];
 
 static mut VMO_TABLE: [ipc::Vmo; NVMO] =
     [ipc::Vmo { frames: [0; ipc::VMO_MAX_PAGES], npages: 0, refs: 0 }; NVMO];
