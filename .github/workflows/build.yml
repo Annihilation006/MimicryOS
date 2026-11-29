@@ -37,6 +37,17 @@ jobs:
         working-directory: pkg
         run: CC=gcc sh build.sh
 
+  init-svcmgr-host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: init state machine host tests
+        working-directory: init
+        run: CC=gcc sh build.sh
+      - name: service manager state machine host tests
+        working-directory: svcmgr
+        run: CC=gcc sh build.sh
+
   kernel:
     runs-on: ubuntu-latest
     steps:
@@ -116,6 +127,7 @@ jobs:
       - mfs-host-tests
       - net-host-tests
       - pkg-host-tests
+      - init-svcmgr-host-tests
       - mfs-flat
       - image
     runs-on: ubuntu-latest
