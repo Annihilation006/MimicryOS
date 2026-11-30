@@ -2124,6 +2124,27 @@ pub extern "C" fn rust_tasks_init() -> i32 {
                 }
                 spawn_elf_image(core::slice::from_raw_parts(ip, ilen), b"", usize::MAX);
             }
+            // 规范 I1/I5: svcmgr 令牌页写 init 的 READY 端点令牌；
+            // 把 NASM 写的 svcmgr 包装成 tmpfs ELF，供 init 用 SYS_SPAWN 拉起。
+            const SVC_TOKEN: u64 = 0x003F_D004;
+            patch_user_region(SVC_TOKEN);
+            core::ptr::write_volatile(SVC_TOKEN as *mut u32, init_ready_ep());
+            static mut SVC_IMG: [u8; 512] = [0; 512];
+            let sp = core::ptr::addr_of_mut!(SVC_IMG) as *mut u8;
+            let slen = elfprog::build_image_code(
+                core::slice::from_raw_parts_mut(sp, 512),
+                0x0040_0000,
+                include_bytes!("svcmgr/ring3.bin"),
+            );
+            if slen > 0 {
+                let sh = match FS.open(b"svcmgr") {
+                    Some(h) => h,
+                    None => return -8,
+                };
+                if FS.write(sh, 0, core::slice::from_raw_parts(sp, slen)) != slen {
+                    return -8;
+                }
+            }
         }
         0
     }
