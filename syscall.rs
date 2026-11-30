@@ -20,6 +20,7 @@ pub const SYS_DMA_FREE: u64 = 24;     /* rdi=IO cap, rsi=句柄 → rax=0 */
 pub const SYS_TASK_TERM: u64 = 25;    /* rdi=TASK cap, rsi=任务槽号 → rax=0 */
 pub const SYS_TASK_WAIT: u64 = 26;    /* rdi=TASK cap, rsi=子槽号, rdx=out[1](退出码) → rax=0 */
 pub const SYS_CAP_GET: u64 = 27;      /* rdi=用途编号 → rax=能力令牌 (0=失败) */
+pub const SYS_EP_CREATE: u64 = 28;   /* 规范 N5: rdi=用途 → rax=新端点令牌 (0=失败) */
 
 pub const CAP_FRAMEBUF: u32 = capability::CAP_VMO; // 帧缓冲就是一种 VMO
 pub const CAP_IOPORT: u32 = capability::CAP_IOPORT; /* I/O 端口与 PCI 配置访问能力 */

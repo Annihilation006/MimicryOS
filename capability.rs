@@ -219,4 +219,27 @@ mod tests {
         assert_eq!(c.derive(x), NO_SLOT);
         assert_eq!(c.grant(CAP_VMO, 5, x), NO_SLOT);
     }
+
+    /// 规范 N6: 能力随 IPC 传递用拷贝语义 —— mint 一根指向同一对象的
+    /// 独立能力 (parent=NO_SLOT), 不进送方的派生树。
+    /// 关键性质: 已交出的能力与送方的能力在撤销链路上完全无关。
+    #[test]
+    fn ipc_copy_independent_of_sender_tree() {
+        let (_a, _b, mut c) = cs(16);
+        let sender = c.grant(CAP_VMO, 77, NO_SLOT);   // 送方的能力
+        let child = c.derive(sender);                // 进了 sender 的派生树
+        // 随消息交出: mint 一根独立能力, parent=NO_SLOT, 不在任何派生树里
+        let handed = c.grant(CAP_VMO, 77, NO_SLOT);
+        assert_ne!(handed, NO_SLOT);
+        assert_ne!(handed, sender);
+        assert_eq!(c.lookup(handed), Some((CAP_VMO, 77)));
+        // 收方撤销 handed: 只杀它自己的后代 (无), 送方的树原封不动
+        assert_eq!(c.revoke(handed), 0);
+        assert_eq!(c.lookup(child), Some((CAP_VMO, 77)));
+        assert_eq!(c.lookup(sender), Some((CAP_VMO, 77)));
+        // 反过来: 回收送方 (级联杀 child), 已交出的 handed 纹丝不动
+        assert_eq!(c.revoke(sender), 1); // 杀 child
+        assert_eq!(c.lookup(child), None);
+        assert_eq!(c.lookup(handed), Some((CAP_VMO, 77)));
+    }
 }

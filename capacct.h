@@ -44,6 +44,9 @@ void payload_ep0_set(unsigned int c);
 
 /* 当前任务是否持有指定类型的硬件能力 (按 slot→task 账本反查) */
 int task_has_ioport(unsigned char task);
+
+/* 当前任务是否持有指定槽位的能力 (规范 N6: 只允许交出自己名下的能力) */
+int capacct_holds(unsigned char task, unsigned int slot);
 #define HW_CAP_SLOT_BASE 200u   /* 硬件能力在能力账本里的槽段起点 */
 
 #endif

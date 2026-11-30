@@ -101,3 +101,9 @@ int capacct_reap(unsigned char task, unsigned int *out, int max) {
     }
     return n;
 }
+
+int capacct_holds(unsigned char task, unsigned int slot)
+{
+    if (slot == 0 || slot >= CACCT_SLOTS) return 0;
+    return cap_owner[slot] == task;
+}

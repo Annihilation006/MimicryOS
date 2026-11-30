@@ -390,8 +390,9 @@ pub extern "C" fn rust_unmap_page(vaddr: u64) -> i32 {
 const NCAPS: usize = 256;
 const NCHMSG: usize = 32;
 // 规范 N5/N6：动态 IPC 端点与 VMO 扩容。
-// 0=ipc服务 1=VFS翻译器请求 2=VFS翻译器应答，其余供 init/服务/网络/包管理预留。
-const NCHAN: usize = 16;
+// 通道 0/1/2 为既有固定通道 (ipc服务/VFS请求/VFS应答), 3..NCHAN-1 由
+// SYS_EP_CREATE 按需创建 (规范 N5: 按需创建端点和通道, 替代固定通道)。
+const NCHAN: usize = 32;
 const NVMO: usize = 24;
 
 static mut IOPORT_RANGES: ioport::RangeTable = ioport::RangeTable::new();
@@ -493,6 +494,13 @@ pub extern "C" fn rust_cap_lookup(slot: u32, out_type: *mut u32, out_id: *mut u3
 #[no_mangle]
 pub extern "C" fn rust_ipc_channel_init() -> i32 {
     unsafe {
+        // 规范 N5: 动态端点位图随通道一起清零, 重入也安全
+        let used = core::ptr::addr_of_mut!(EP_CH_USED) as *mut bool;
+        let mut i = 0usize;
+        while i < NCHAN {
+            *used.add(i) = false;
+            i += 1;
+        }
         let base = core::ptr::addr_of_mut!(CHAN) as *mut Option<ipc::Channel>;
         let stor = core::ptr::addr_of_mut!(CH_STORAGE) as *mut ipc::Message;
         let mut i = 0usize;
@@ -502,6 +510,40 @@ pub extern "C" fn rust_ipc_channel_init() -> i32 {
         }
     }
     0
+}
+
+/// 规范 N5: 按需创建端点与通道。从空闲通道里分配一条, mint 一根
+/// ENDPOINT 能力归调用方所有。返回令牌, 失败返回 0。
+#[no_mangle]
+pub extern "C" fn rust_ep_create(usage: u32) -> u32 {
+    unsafe {
+        let used = core::ptr::addr_of_mut!(EP_CH_USED) as *mut bool;
+        let mut cid = NCHAN;
+        let mut i = 0usize;
+        while i < NCHAN {
+            if !*used.add(i) {
+                cid = i;
+                break;
+            }
+            i += 1;
+        }
+        if cid == NCHAN {
+            return 0; // 通道耗尽
+        }
+        let c = match caps_opt() {
+            Some(c) => c,
+            None => return 0,
+        };
+        let tok = (*c).grant(capability::CAP_ENDPOINT, cid as u32, capability::NO_SLOT);
+        if tok == capability::NO_SLOT {
+            return 0;
+        }
+        let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+        capacct_note(tok, (*s).cur_index() as u8);
+        *used.add(cid) = true;
+        let _ = usage;
+        tok
+    }
 }
 
 /// 端点令牌 → (通道号, 通道). 令牌必须是 CAP_ENDPOINT 且 id 落在通道表内
@@ -520,6 +562,8 @@ unsafe fn ep_channel(token: u32) -> Option<(usize, *mut ipc::Channel)> {
 }
 
 /// 通道 c 上有新消息就把登记的等待者叫醒 (发送侧统一负责)
+/// 同时按规范 N10 唤醒因队列满而阻塞的发送者: 接收方消费一条消息
+/// 就腾出一个槽位, 发送者重试即可成功。
 unsafe fn chan_wake(c: usize) {
     let w = core::ptr::addr_of_mut!(CHAN_WAITER) as *mut usize;
     let idx = *w.add(c);
@@ -528,10 +572,44 @@ unsafe fn chan_wake(c: usize) {
         (*s).wake(idx);
         *w.add(c) = usize::MAX;
     }
+    let sw = core::ptr::addr_of_mut!(CHAN_SEND_WAITER) as *mut usize;
+    let sidx = *sw.add(c);
+    if sidx != usize::MAX {
+        let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+        (*s).wake(sidx);
+        *sw.add(c) = usize::MAX;
+    }
+}
+
+/// 规范 N6: 能力随 IPC 传递。send_cap != 0 时, 校验调用方名下确有该槽,
+/// 再 mint 一根指向同一对象的独立能力放进消息。
+/// 拷贝语义: 新槽 parent=NO_SLOT, 不进原槽的派生树 —— 收方撤销不会级联回送方,
+/// 送方也不因交出而失去能力。
+unsafe fn mint_passable(send_cap: u32, me: u8) -> u32 {
+    if send_cap == 0 {
+        return 0;
+    }
+    let c = match caps_opt() {
+        Some(c) => c,
+        None => return 0,
+    };
+    let (t, id) = match (*c).lookup(send_cap) {
+        Some(x) => x,
+        None => return 0,
+    };
+    // 规范 §7.8 最小权限: 只允许端点与 VMO 随 IPC 传递
+    if t != capability::CAP_ENDPOINT && t != capability::CAP_VMO {
+        return 0;
+    }
+    // 规范 §7: 不得交出自己没有的能力
+    if capacct_holds(me, send_cap) == 0 {
+        return 0;
+    }
+    (*c).grant(t, id, capability::NO_SLOT)
 }
 
 #[no_mangle]
-pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64) -> i32 {
+pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64, send_cap: u32) -> i32 {
     let len = len as usize;
     if len > ipc::MSG_PAYLOAD {
         return -2;
@@ -540,8 +618,13 @@ pub extern "C" fn rust_ipc_send(cap: u32, buf: *const u8, len: u64) -> i32 {
         Some(x) => x,
         None => return -3,
     };
+    let me = unsafe {
+        let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+        (*s).cur_index() as u8
+    };
+    let pass = unsafe { mint_passable(send_cap, me) };
     let ch = unsafe { &mut *chp };
-    let mut m = ipc::Message { cap, len: len as u16, data: [0; ipc::MSG_PAYLOAD] };
+    let mut m = ipc::Message { cap: pass, len: len as u16, data: [0; ipc::MSG_PAYLOAD] };
     unsafe {
         let dst = m.data.as_mut_ptr();
         for i in 0..len {
@@ -814,6 +897,7 @@ extern "C" {
     fn hw_range_add(base: u16, mask: u16) -> u32;
     fn hw_range_allows(group: u32, port: u16) -> i32;
     fn task_has_ioport(task: u8) -> i32;
+    fn capacct_holds(task: u8, slot: u32) -> i32;
     fn ata_drv_read(lba: u64, count: u16, buf: *mut u8) -> i32;
     fn ata_drv_write(lba: u64, count: u16, buf: *const u8) -> i32;
 }
@@ -932,6 +1016,27 @@ unsafe fn spawn_probe_app() -> u64 {
     patch_user_region(MFS_CODE);
     core::ptr::copy_nonoverlapping(blob.as_ptr(), MFS_CODE as *mut u8, blob.len());
     // 栈放在镜像区内部 (0x2000000+0x40000), 与窗口路径同理, 避开内核 .bss 静态栈
+    let stk = MFS_CODE + 0x4_0000;
+    patch_user_region(stk - 8);
+    let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+    match (*s).spawn_user(MFS_CODE, stk) {
+        Some(i) => {
+            (*s).set_irq_top(i as usize, irq_top_for(i as usize));
+            i as u64
+        }
+        None => u64::MAX,
+    }
+}
+
+// 规范 N5/N6 运行时自检: 动态端点创建 + 能力随 IPC 传递环回。
+// 自给自足不依赖既有令牌, 结果写 fd7 (行24)。
+unsafe fn spawn_probe_ipc_app() -> u64 {
+    let blob: &[u8] = include_bytes!("uapp/probe_ipc.bin");
+    if blob.is_empty() {
+        return u64::MAX;
+    }
+    patch_user_region(MFS_CODE);
+    core::ptr::copy_nonoverlapping(blob.as_ptr(), MFS_CODE as *mut u8, blob.len());
     let stk = MFS_CODE + 0x4_0000;
     patch_user_region(stk - 8);
     let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
@@ -1374,14 +1479,43 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             return 0;
         }
         if f.rax == 4 {
-            // 发送按令牌路由到对应通道, 成功后 rust_ipc_send 内部唤醒该通道的等待者
-            f.rax = if ep_cap_check(f.rdi as u32) {
-                let len = if f.rdx > 48 { 48 } else { f.rdx };
-                rust_ipc_send(f.rdi as u32, f.rsi as *const u8, len) as u64
-            } else {
-                u64::MAX
-            };
-            return 0;
+            // 规范 N6: r10 = 随消息交出的能力槽 (0 = 不交出)
+            // 规范 N10: 队列满时让出 CPU 并重试, 不返回错误
+            if !ep_cap_check(f.rdi as u32) {
+                f.rax = u64::MAX;
+                return 0;
+            }
+            let len = if f.rdx > 48 { 48 } else { f.rdx };
+            let tok = f.rdi as u32;
+            let scap = f.r10 as u32;
+            let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+            loop {
+                let r = unsafe { rust_ipc_send(tok, f.rsi as *const u8, len, scap) };
+                if r == 0 {
+                    f.rax = 0;
+                    return 0;
+                }
+                if r != -1 {
+                    // 端点无效 / 长度超限: 不可恢复
+                    f.rax = u64::MAX;
+                    return 0;
+                }
+                // 队列满: 登记为发送方等待者, 让出 CPU, 被唤醒后以失败返回,
+                // 由调用方重试 (规范 N10: 让出 CPU 并重试)
+                match unsafe { ep_channel(tok) } {
+                    Some((c, _)) => {
+                        let w = core::ptr::addr_of_mut!(CHAN_SEND_WAITER) as *mut usize;
+                        *w.add(c) = (*s).cur_index();
+                        (*s).block_cur();
+                        f.rax = u64::MAX;
+                        return rust_schedule(frame as u64);
+                    }
+                    None => {
+                        f.rax = u64::MAX;
+                        return 0;
+                    }
+                }
+            }
         }
         // 5 = IPC_RECV: 按令牌路由到对应通道, 收到就拷给用户, 空了就登记等待并阻塞
         if f.rax == 5 {
@@ -1392,8 +1526,15 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                     return 0;
                 }
             };
-            let r = rust_ipc_recv_ch(cid, f.rsi as *mut u8, f.rdx as *mut u64, f.r8 as *mut u32);
+            let cap_out = f.r8 as *mut u32;
+            let r = rust_ipc_recv_ch(cid, f.rsi as *mut u8, f.rdx as *mut u64, cap_out);
             if r == 0 {
+                // 规范 N6: 消息里带的能力归接收方所有
+                let got = core::ptr::read_volatile(cap_out);
+                if got != 0 {
+                    let s2: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+                    capacct_note(got, (*s2).cur_index() as u8);
+                }
                 f.rax = 0;
                 return 0;
             }
@@ -1599,6 +1740,11 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             f.rax = if tok != 0 && tok != capability::NO_SLOT { tok as u64 } else { u64::MAX };
             return 0;
         }
+        // 28 = SYS_EP_CREATE: 规范 N5 按需创建端点与通道 → rax=新端点令牌
+        if f.rax == syscall::SYS_EP_CREATE {
+            f.rax = unsafe { rust_ep_create(f.rdi as u32) } as u64;
+            return 0;
+        }
         // 22/23/24 = DMA_ALLOC / DMA_ADDR / DMA_FREE
         // 规范 N4: 内核划出专用 DMA 区, 驱动服务拿物理地址写网卡描述符
         if f.rax == syscall::SYS_DMA_ALLOC {
@@ -1709,6 +1855,12 @@ static mut STACK_C: [u8; 16384] = [0; 16384];
 static mut IPC_COUNT: u32 = 0;
 static mut IPC_SCRATCH: [u8; 64] = [0; 64];
 static mut CHAN_WAITER: [usize; NCHAN] = [usize::MAX; NCHAN]; // 每通道一个阻塞等待者
+// 规范 N10: 发送方队列满时让出 CPU 并重试 —— 每通道一个阻塞发送者,
+// 接收方消费消息时唤醒, 避免忙等。
+static mut CHAN_SEND_WAITER: [usize; NCHAN] = [usize::MAX; NCHAN];
+// 规范 N5: 动态端点位图 —— 标记哪些通道已存在端点能力,
+// SYS_EP_CREATE 只从空闲通道分配。
+static mut EP_CH_USED: [bool; NCHAN] = [false; NCHAN];
 
 // fs 监视线程: 读 LOG 文件首字节上屏第 9 行, 爬升 = 用户写→内核存→内核读 全通
 static mut STACK_D: [u8; 16384] = [0; 16384];
@@ -1810,6 +1962,15 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         let nb: *mut u64 = core::ptr::addr_of_mut!(NETDRV_BRK_BASE);
         *nb = 0x0300_0000;
         rust_ipc_channel_init();
+        // 规范 N5: 既有固定通道 0/1/2/3 已存在端点能力, 标记为已占用,
+        // 动态创建从通道 4 开始。
+        {
+            let used = core::ptr::addr_of_mut!(EP_CH_USED) as *mut bool;
+            *used.add(0) = true;
+            *used.add(1) = true;
+            *used.add(2) = true;
+            *used.add(3) = true;
+        }
         vmo_init(); // 共享内存池上线
         // 帧缓冲参数从 bootboot 抄 (fb_ptr@0x28, scanline/width/height)
         let bb = &*(0xffff_ffff_ffe0_0000usize as *const u8);
@@ -1927,6 +2088,8 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         // argv 端到端: 与 ELF 初始 spawn 完全同上下文 (enable 前直接装载),
         // 参数 "WORLD" 走栈页参数块, 程序 write(fd3) 画到行 20
         spawn_elf_image(core::slice::from_raw_parts(vp, vn), b"WORLD", usize::MAX);
+        // 规范 N5/N6 运行时自检: 动态端点 + 能力随 IPC 传递环回
+        spawn_probe_ipc_app();
         0
     }
 }
