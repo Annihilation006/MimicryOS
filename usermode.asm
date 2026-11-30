@@ -103,7 +103,14 @@ global tss
 
 global syscall_int_entry
 extern vmo_syscall
+extern SYSCALL_KERNEL_STACK_TOP
+extern SYSCALL_USER_FRAME_RSP
 syscall_int_entry:
+    ; --- 内核改用独立内核栈, 不再借用用户栈 ---
+    ; 内核在用户栈上开栈帧会覆盖用户调用点的返回地址, syscall 返回后
+    ; 用户态跳到被破坏的地址。改为: 寄存器帧仍按原布局建在用户栈 (供调度器
+    ; 保存/恢复任务上下文, 与 IRQ 路径布局一致), 内核执行一律在独立内核栈。
+    ; 中断门在 syscall 期间关中断, 单核下 syscall 不会嵌套, 故用单个栈。
     push qword 0                    ; err 垫平 — 帧统一成 22 槽, 和 IRQ 路径同布局
     push qword 128                  ; int_no
     push rax
@@ -121,7 +128,9 @@ syscall_int_entry:
     push r13
     push r14
     push r15
-    mov rdi, rsp                    ; SyscallFrame*
+    mov [rel SYSCALL_USER_FRAME_RSP], rsp   ; 记下用户栈上的 frame 起点
+    mov rsp, [rel SYSCALL_KERNEL_STACK_TOP] ; 切到内核栈
+    mov rdi, [rel SYSCALL_USER_FRAME_RSP]   ; SyscallFrame* (在用户栈上)
     mov rax, [rdi + 112]            ; 系统调用号
     cmp rax, 9
     je .vmo
@@ -135,7 +144,10 @@ syscall_int_entry:
     test rax, rax
     jz .keep
     mov rsp, rax                    ; yield/阻塞: 换栈切任务
+    jmp .popregs
 .keep:
+    mov rsp, [rel SYSCALL_USER_FRAME_RSP]  ; 切回用户栈上的 frame
+.popregs:
     pop r15
     pop r14
     pop r13
