@@ -852,18 +852,6 @@ static mut SCHED: task::Scheduler = task::Scheduler::new();
 // 运行期 late spawn (SYS_SPAWN / run 命令) 也能按槽补配
 static mut IRQ_STACKS: [[u8; 4096]; task::TASK_SLOTS] = [[0; 4096]; task::TASK_SLOTS];
 
-// syscall 专用内核栈: int 0x80 入口切到这里, 内核不借用用户栈。
-// 中断门在 syscall 期间关中断, 单核下 syscall 不会嵌套, 故用单个栈。
-const SYSCALL_STACK_SIZE: usize = 16384;
-static mut SYSCALL_STACK: [u8; SYSCALL_STACK_SIZE] = [0; SYSCALL_STACK_SIZE];
-
-/// syscall 内核栈顶 (usermode.asm 的 syscall_int_entry 读取)
-#[no_mangle]
-pub static mut SYSCALL_KERNEL_STACK_TOP: u64 = 0;
-
-/// syscall 用户栈 frame 指针槽 (供 usermode.asm 直接寻址)
-#[no_mangle]
-pub static mut SYSCALL_USER_FRAME_RSP: u64 = 0;
 
 unsafe fn irq_top_for(idx: usize) -> u64 {
     (core::ptr::addr_of_mut!(IRQ_STACKS) as u64) + ((idx as u64) + 1) * 4096
@@ -1966,11 +1954,6 @@ extern "C" fn thread_ipc() -> ! {
 #[no_mangle]
 pub extern "C" fn rust_tasks_init() -> i32 {
     unsafe {
-        // syscall 内核栈顶: 供 usermode.asm 的 syscall_int_entry 切换
-        {
-            let top = (core::ptr::addr_of_mut!(SYSCALL_STACK) as u64) + SYSCALL_STACK_SIZE as u64;
-            core::ptr::write_volatile(core::ptr::addr_of_mut!(SYSCALL_KERNEL_STACK_TOP), top);
-        }
         // 能力系统上线, 发两把钥匙: 帧缓冲(VMO) + IPC 端点(ENDPOINT)
         rust_cap_init();
         capacct_init(); // [test] C 侧归属账本随能力系统一起上线

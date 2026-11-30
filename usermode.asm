@@ -101,10 +101,17 @@ usermode_init:
 ; 末级 4K 页时整 PD 的 512 个 PTE 全放行（.data 掉哪页都不怕）
 global tss
 
+; --- syscall 内核栈与保存槽 ---
+; 放在本文件 .bss 段: 汇编定义的符号读写可靠 (Rust 的 static mut 在本裸机
+; 环境下写入不可靠)。.bss 在内核高半区, 已由内核页表映射。
+section .bss
+global SYSCALL_USER_FRAME_RSP
+SYSCALL_USER_FRAME_RSP: resq 1
+SYSCALL_STACK: resb 16384
+
+section .text
 global syscall_int_entry
 extern vmo_syscall
-extern SYSCALL_KERNEL_STACK_TOP
-extern SYSCALL_USER_FRAME_RSP
 syscall_int_entry:
     ; --- 内核改用独立内核栈, 不再借用用户栈 ---
     ; 内核在用户栈上开栈帧会覆盖用户调用点的返回地址, syscall 返回后
@@ -128,9 +135,15 @@ syscall_int_entry:
     push r13
     push r14
     push r15
-    mov [rel SYSCALL_USER_FRAME_RSP], rsp   ; 记下用户栈上的 frame 起点
-    mov rsp, [rel SYSCALL_KERNEL_STACK_TOP] ; 切到内核栈
-    mov rdi, [rel SYSCALL_USER_FRAME_RSP]   ; SyscallFrame* (在用户栈上)
+    mov rbx, rsp                    ; rbx = 用户栈上的 frame 起点
+    ; frame 指针存内核栈固定槽 (栈顶下 8 字节): 每次 syscall 独立,
+    ; 避免 IRQ 嵌套 syscall 时被全局槽覆盖。
+    lea rax, [rel SYSCALL_STACK]
+    add rax, 16384                  ; rax = 内核栈顶
+    mov rsp, rax                    ; 切到内核栈
+    sub rsp, 8                      ; 留一格存 frame 指针
+    mov [rsp], rbx                  ; 每次 syscall 独立, IRQ 嵌套不互相覆盖
+    mov rdi, rbx                    ; SyscallFrame* (在用户栈上)
     mov rax, [rdi + 112]            ; 系统调用号
     cmp rax, 9
     je .vmo
@@ -146,7 +159,8 @@ syscall_int_entry:
     mov rsp, rax                    ; yield/阻塞: 换栈切任务
     jmp .popregs
 .keep:
-    mov rsp, [rel SYSCALL_USER_FRAME_RSP]  ; 切回用户栈上的 frame
+    mov rbx, [rsp]                  ; 取回 frame 指针 (内核栈上, 每次 syscall 独立)
+    mov rsp, rbx                    ; 切回用户栈上的 frame
 .popregs:
     pop r15
     pop r14
