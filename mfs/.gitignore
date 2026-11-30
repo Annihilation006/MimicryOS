@@ -13,3 +13,4 @@ hello
 *.obj
 mfs.exe
 mfs.map
+test_snapcmd

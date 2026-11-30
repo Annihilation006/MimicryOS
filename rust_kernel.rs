@@ -894,6 +894,10 @@ extern "C" {
     fn payload_ep0_set(c: u32);
     fn hwcap_set_io(h: u32);
     fn netdrv_ep_set(c: u32);
+    fn init_spawn_cap() -> u32;
+    fn init_spawn_cap_set(c: u32);
+    fn init_ready_ep() -> u32;
+    fn init_ready_ep_set(c: u32);
     fn hw_range_add(base: u16, mask: u16) -> u32;
     fn hw_range_allows(group: u32, port: u16) -> i32;
     fn task_has_ioport(task: u8) -> i32;
@@ -1734,6 +1738,8 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             let tok = match role {
                 1 => 1,
                 2 => netdrv_ep_cap(),
+                3 => init_spawn_cap(),
+                4 => init_ready_ep(),
                 _ => 0,
             };
             // 令牌必须真的存在 (能力槽有效), 否则拒绝
@@ -1929,6 +1935,10 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         payload_ep_q_set(eq);
         let er = rust_cap_grant(capability::CAP_ENDPOINT, 2);
         payload_ep_r_set(er);
+        // init 引导链 (规范 I4/I5): SYS_SPAWN 能力。
+        // 用 CAP_FRAMEBUF 类型, SYS_SPAWN 的 fb_cap_check 接受它。
+        // READY 端点在 IPC 通道初始化之后创建（见下方）。
+        init_spawn_cap_set(rust_cap_grant(syscall::CAP_FRAMEBUF, 0));
         // 网卡驱动服务 (网络规范 N1/N2/N4): 发一块硬件能力
         //   端口区间: PCI 配置口 0x0CF8/0x0CFC + RTL8139 BAR0 0xC000-0xC0FF
         //   两者地址不连续, 用范围表登记; 范围之外的端口一律拒绝 (默认拒绝)
@@ -1971,6 +1981,9 @@ pub extern "C" fn rust_tasks_init() -> i32 {
             *used.add(2) = true;
             *used.add(3) = true;
         }
+        // init 的 READY 端点 (规范 I5): 动态创建一条通道, 令牌经 SYS_CAP_GET(4)
+        // 交给 init, 也写进 svcmgr 令牌页让其回送 READY。
+        init_ready_ep_set(rust_ep_create(0));
         vmo_init(); // 共享内存池上线
         // 帧缓冲参数从 bootboot 抄 (fb_ptr@0x28, scanline/width/height)
         let bb = &*(0xffff_ffff_ffe0_0000usize as *const u8);

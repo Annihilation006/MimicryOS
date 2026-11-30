@@ -12,6 +12,8 @@ static unsigned char cap_owner[CACCT_SLOTS];
 /* 跨模块共享的能力令牌 (见 capacct.h) */
 static unsigned int hwcap_io_h;
 static unsigned int netdrv_ep_c;
+static unsigned int init_spawn_c;
+static unsigned int init_ready_ep_c;
 static unsigned int mfs_cap_v;
 static unsigned int payload_tok, payload2_tok, payload3_tok, ep_q_tok, ep_r_tok, ep0_tok;
 
@@ -63,9 +65,16 @@ void capacct_init(void) {
     }
     hwcap_io_h = 0;
     netdrv_ep_c = 0;
+    init_spawn_c = 0;
+    init_ready_ep_c = 0;
     mfs_cap_v = 0;
     payload_tok = payload2_tok = payload3_tok = ep_q_tok = ep_r_tok = ep0_tok = 0;
 }
+
+unsigned int init_spawn_cap(void) { return init_spawn_c; }
+void init_spawn_cap_set(unsigned int c) { init_spawn_c = c; }
+unsigned int init_ready_ep(void) { return init_ready_ep_c; }
+void init_ready_ep_set(unsigned int c) { init_ready_ep_c = c; }
 
 unsigned int hwcap_io(void) { return hwcap_io_h; }
 unsigned int netdrv_ep_cap(void) { return netdrv_ep_c; }

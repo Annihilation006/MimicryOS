@@ -42,6 +42,14 @@ void payload_ep_r_set(unsigned int c);
 unsigned int payload_ep0(void);
 void payload_ep0_set(unsigned int c);
 
+/* init 引导链的能力令牌 (规范 I4/I5):
+ * init_spawn_cap : init 用 SYS_SPAWN 拉起引导组件 (CAP_FRAMEBUF 类型)
+ * init_ready_ep  : init 收 READY 的端点, svcmgr 从令牌页取得后回送 READY */
+unsigned int init_spawn_cap(void);
+void init_spawn_cap_set(unsigned int c);
+unsigned int init_ready_ep(void);
+void init_ready_ep_set(unsigned int c);
+
 /* 当前任务是否持有指定类型的硬件能力 (按 slot→task 账本反查) */
 int task_has_ioport(unsigned char task);
 
