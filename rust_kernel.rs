@@ -2090,6 +2090,28 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         spawn_elf_image(core::slice::from_raw_parts(vp, vn), b"WORLD", usize::MAX);
         // 规范 N5/N6 运行时自检: 动态端点 + 能力随 IPC 传递环回
         spawn_probe_ipc_app();
+        // 规范 I1/I6: 内核拉起 init（Rust 用户态引导程序）。
+        // init.bin 是位置无关平坦二进制, 用与 hello/argv 相同的 ELF 包装
+        // 走 tmpfs → ELF 解析 → ring3 装载链路, 不依赖 .bss。
+        {
+            static mut INIT_IMG: [u8; 512] = [0; 512];
+            let ip = core::ptr::addr_of_mut!(INIT_IMG) as *mut u8;
+            let ilen = elfprog::build_image_code(
+                core::slice::from_raw_parts_mut(ip, 512),
+                0x0040_0000,
+                include_bytes!("init/init.bin"),
+            );
+            if ilen > 0 {
+                let ih = match FS.open(b"initring") {
+                    Some(h) => h,
+                    None => return -7,
+                };
+                if FS.write(ih, 0, core::slice::from_raw_parts(ip, ilen)) != ilen {
+                    return -7;
+                }
+                spawn_elf_image(core::slice::from_raw_parts(ip, ilen), b"", usize::MAX);
+            }
+        }
         0
     }
 }
