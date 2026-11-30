@@ -15,3 +15,4 @@ uapp/*.bin
 netdrv/*.o
 netdrv/*.elf
 netdrv/*.bin
+boot/

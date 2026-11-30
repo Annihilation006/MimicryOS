@@ -989,6 +989,11 @@ unsafe fn tlb_flush() {
 // tmpfs 实例: 载荷 open/write, 监视线程 read
 static mut FS: tmpfs::TmpFs = tmpfs::TmpFs::new();
 
+// SYS_SPAWN / shell run 读取 tmpfs ELF 用的内核侧缓冲。
+// 内核 syscall 不切栈, 在用户栈上开大数组会覆盖用户程序的栈帧,
+// 故放内核侧静态数组 (标量数组逐字节写在本裸机环境可靠)。
+static mut SPAWN_BIN: [u8; 256] = [0; 256];
+
 // SYS_SPAWN 的装载窗口: 每个动态进程 2 页 (段 + 栈), 基址递增
 // BOOTBOOT 把 RAM 恒等映射成 2MB 大页, 4K map_page 插不进去 ——
 // 与现有用户区同款打法: 恒等物理页上 patch_user_region 放行, 直映射拷段
@@ -1475,12 +1480,12 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 }
                 match FS.open(&name) {
                     Some(h) => {
-                        let mut bin = [0u8; tmpfs::FILE_CAP];
-                        let n = FS.read(h, 0, &mut bin);
+                        let binp = core::ptr::addr_of_mut!(SPAWN_BIN) as *mut u8;
+                        let n = FS.read(h, 0, core::slice::from_raw_parts_mut(binp, tmpfs::FILE_CAP));
                         if n == 0 {
                             u64::MAX
                         } else {
-                            spawn_elf_image(&bin[..n], &arg[..alen], (*core::ptr::addr_of_mut!(SCHED)).cur_index())
+                            spawn_elf_image(core::slice::from_raw_parts(binp, n), &arg[..alen], (*core::ptr::addr_of_mut!(SCHED)).cur_index())
                         }
                     }
                     None => u64::MAX,
@@ -2151,7 +2156,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
                 // 无需先写 tmpfs (其 256B 上限会截断大镜像并 return -7)。
                 spawn_elf_image(core::slice::from_raw_parts(ip, ilen), b"", usize::MAX);
             }
-            // 规范 I1/I5: svcmgr 令牌页写 init 的 READY 端点令牌；
+            // 规范 I1/I5: svcmgr 的 READY 端点令牌写令牌页；
             // 把 NASM 写的 svcmgr 包装成 tmpfs ELF，供 init 用 SYS_SPAWN 拉起。
             const SVC_TOKEN: u64 = 0x003F_D004;
             patch_user_region(SVC_TOKEN);
@@ -2225,14 +2230,14 @@ pub extern "C" fn rust_spawn_file(name: *const u8, arg: *const u8, arglen: u64) 
         match FS.open(&nm) {
             Some(h) => {
                 *dbg = 0xC1;
-                let mut bin = [0u8; tmpfs::FILE_CAP];
-                let n = FS.read(h, 0, &mut bin);
+                let binp = core::ptr::addr_of_mut!(SPAWN_BIN) as *mut u8;
+                let n = FS.read(h, 0, core::slice::from_raw_parts_mut(binp, tmpfs::FILE_CAP));
                 if n == 0 {
                     *dbg = 0xCD;
                     return u64::MAX;
                 }
                 *dbg = 0xC0 | (n as u32 & 0xFF); // 读到的长度低 8 位
-                let r = spawn_elf_image(&bin[..n], &ab[..alen], usize::MAX);
+                let r = spawn_elf_image(core::slice::from_raw_parts(binp, n), &ab[..alen], usize::MAX);
                 *dbg = 0xC3;
                 r
             }
