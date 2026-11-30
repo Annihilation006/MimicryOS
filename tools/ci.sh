@@ -108,6 +108,26 @@ sys.exit(0 if n > 150 else 1)
 PYEOF
 fi
 
+if [ "$FAIL" -eq 0 ]; then
+    echo "-- [extra] init Ring3 心跳检查 (行23) --"
+    python3 - "$SHOT" <<'PYEOF' || FAIL=1
+import sys
+d = open(sys.argv[1], 'rb').read()
+p = d.split(b'\n', 3)
+w, h = map(int, p[1].split())
+raw = p[3]
+n = 0
+for y in range(391, 408):
+    for x in range(0, 60):
+        i = (y * w + x) * 3
+        if raw[i] + raw[i+1] + raw[i+2] > 180:
+            n += 1
+print('init 行23 亮像素:', n)
+# fd6→行23, 4 字符 INIT 约 128 亮像素; 无输出时接近 0
+sys.exit(0 if n > 60 else 1)
+PYEOF
+fi
+
 rm -rf boot
 echo
 if [ "$FAIL" -eq 0 ]; then
