@@ -2107,21 +2107,16 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         // init.bin 是位置无关平坦二进制, 用与 hello/argv 相同的 ELF 包装
         // 走 tmpfs → ELF 解析 → ring3 装载链路, 不依赖 .bss。
         {
-            static mut INIT_IMG: [u8; 512] = [0; 512];
+            static mut INIT_IMG: [u8; 1024] = [0; 1024];
             let ip = core::ptr::addr_of_mut!(INIT_IMG) as *mut u8;
             let ilen = elfprog::build_image_code(
-                core::slice::from_raw_parts_mut(ip, 512),
+                core::slice::from_raw_parts_mut(ip, 1024),
                 0x0040_0000,
                 include_bytes!("init/init.bin"),
             );
             if ilen > 0 {
-                let ih = match FS.open(b"initring") {
-                    Some(h) => h,
-                    None => return -7,
-                };
-                if FS.write(ih, 0, core::slice::from_raw_parts(ip, ilen)) != ilen {
-                    return -7;
-                }
+                // spawn_elf_image 直接从包装缓冲装载, 不读 tmpfs;
+                // 无需先写 tmpfs (其 256B 上限会截断大镜像并 return -7)。
                 spawn_elf_image(core::slice::from_raw_parts(ip, ilen), b"", usize::MAX);
             }
             // 规范 I1/I5: svcmgr 令牌页写 init 的 READY 端点令牌；
