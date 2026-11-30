@@ -117,6 +117,7 @@ extern "C" {
     fn port_outl(port: u16, val: u32);
 }
 
+
 // ============================================================
 // CPU 互操作桥（验证三方混合链接）
 // ============================================================
@@ -1423,8 +1424,10 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             return 0;
         }
         // 1 = SYS_WRITE 的 Linux 兼容形态: fd1→行11, fd2→行14, fd3→行20, fd4→行21 (MFS),
-        // fd5→行22 (网卡驱动服务), fd6→行23 (服务管理器), fd7→行24 (init) (不走能力门)
-        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 7 {
+        // fd5→行22 (网卡驱动服务), fd6→行23 (服务管理器), fd7→行24 (init),
+        // fd8→行25 (内核诊断), fd9→行26 (svcmgr 诊断),
+        // fd10→行27 / fd11→行28 / fd12→行29 (init 三阶段诊断)
+        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 13 {
             let row = match f.rdi {
                 2 => 14,
                 3 => 20,
@@ -1432,6 +1435,11 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 5 => 22,
                 6 => 23,
                 7 => 24,
+                8 => 25,
+                9 => 26,
+                10 => 27,
+                11 => 40,
+                12 => 41,
                 _ => 11,
             };
             let len = if f.rdx > 64 { 64 } else { f.rdx } as usize;
@@ -1549,6 +1557,30 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             (*s).block_cur();
             f.rax = 0;
             return rust_schedule(frame as u64);
+        }
+        // 29 = SYS_IPC_RECV_NB: 非阻塞收。通道空立即返回 u64::MAX, 不挂起。
+        // init 规范 §5.3: READY 有超时, 用轮询+睡眠实现, 避免依赖阻塞恢复路径。
+        if f.rax == syscall::SYS_IPC_RECV_NB {
+            let cid = match unsafe { ep_channel(f.rdi as u32) } {
+                Some((c, _)) => c,
+                None => {
+                    f.rax = u64::MAX;
+                    return 0;
+                }
+            };
+            let cap_out = f.r8 as *mut u32;
+            let r = rust_ipc_recv_ch(cid, f.rsi as *mut u8, f.rdx as *mut u64, cap_out);
+            if r == 0 {
+                let got = core::ptr::read_volatile(cap_out);
+                if got != 0 {
+                    let s2: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+                    capacct_note(got, (*s2).cur_index() as u8);
+                }
+                f.rax = 0;
+            } else {
+                f.rax = u64::MAX;
+            }
+            return 0;
         }
         // 12 = YIELD: 主动让出 CPU
         if f.rax == 12 {
