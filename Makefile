@@ -84,7 +84,7 @@ kernel.elf: $(OBJS) linker.ld
 	$(LD) -m elf_x86_64 -T linker.ld --no-pie -o kernel.elf $(OBJS)
 
 clean:
-	rm -f *.o *.elf font.o
+	rm -f *.o *.elf font.o init/rs/ring3.o init/init.elf init/init.bin svcmgr/ring3.bin
 
 .PHONY: all clean
 
@@ -112,9 +112,18 @@ ioport.o: ioport.S
 netdrv/netdrv.bin: netdrv/netdrv.S
 	$(MAKE) -C netdrv
 
-# init 用户态引导程序 (Rust no_std): 平坦二进制, init 规范 §10
-init/init.bin: init/rs/ring3.rs init/link.ld init/Makefile
-	$(MAKE) -C init LD=$(LD) OBJCOPY=$(OBJCOPY)
+# init 用户态引导程序 (Rust no_std): 平坦二进制, init 规范 §10。
+# 内联构建 (不递归 make): 消除嵌套 make 与主构建并发时的临时文件竞争,
+# 且 rustc 的 init/rs/ring3.o 与内核 rust_kernel.o 各自独立输出。
+init/rs/ring3.o: init/rs/ring3.rs
+	$(RUSTC) --crate-type bin --target x86_64-unknown-none --edition 2021 \
+	    -C panic=abort -C relocation-model=static --emit=obj -o $@ $<
+
+init/init.elf: init/rs/ring3.o init/link.ld
+	$(LD) -T init/link.ld -nostdlib --no-pie -o $@ $<
+
+init/init.bin: init/init.elf
+	$(OBJCOPY) -O binary $< $@
 
 # ── test 分支新增：ring3 用户程序 (NASM -f bin 裸二进制, 经 include_bytes 进内核) ──
 uapp/hello.bin: uapp/hello.asm
