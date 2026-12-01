@@ -1,8 +1,16 @@
-// init 的 Ring3 薄壳：把状态机与真实 syscall 接起来。
-// 产物为位置无关平坦二进制，装到 0x400000，不依赖 .bss。
-// 当前实现最小闭环：周期性向 init 控制台行(fd6)打印心跳，
-// 证明 init 已由内核拉起并持续运行（规范 I1）。
-// 后续接入 state.rs 的 READY/TICK/SPAWN 事件。
+// init 的 Ring3 引导程序（规范 init §4/§5，I1/I2/I5）
+//
+// 最小可用闭环：
+//   1. 按引导表启动 svcmgr（规范 §4：v1 引导表 {fs, svcmgr}，本版先接 svcmgr）
+//   2. 等 svcmgr 回送 READY（48 字节，op=1），带超时（规范 §5.3，30 秒）
+//   3. 收到 READY 校验长度与 op，结果写 fd6（屏幕行 23）
+//   4. init 不退出（规范 §9.1），持续保活
+//
+// 实现约束：
+//   - 位置无关：字符串在栈上构造，不依赖 .bss，也不依赖 .rodata 字面量
+//     （平坦二进制装载后 .rodata 的引用在本内核环境下不可靠）
+//   - 接收缓冲用 SYS_BRK 申请（规范 §10：缓冲区来自 SYS_BRK 或 SYS_VMO_CREATE）
+//   - 所有长度先校验再使用（规范 §9.5）
 
 #![no_std]
 #![no_main]
@@ -10,38 +18,174 @@
 use core::arch::asm;
 
 const SYS_WRITE: u64 = 1;
+const SYS_IPC_RECV_NB: u64 = 29;
+const SYS_BRK: u64 = 15;
 const SYS_SLEEP: u64 = 14;
 const SYS_YIELD: u64 = 12;
+const SYS_CAP_GET: u64 = 27;
+const SYS_SPAWN: u64 = 11;
+
+/// READY 等待超时：30 秒 / 100ms 一轮（规范 §5.3）
+const READY_TIMEOUT_ROUNDS: u32 = 300;
+/// BRK 缓冲：48 字节消息体 + 8 字节长度 + 4 字节能力 + 4 字节对齐
+const BRK_SIZE: u64 = 64;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {
-        unsafe { asm!("int 0x80", in("rax") SYS_YIELD, lateout("rax") _) };
+        unsafe { asm!("int 0x80", in("rax") SYS_YIELD, lateout("rax") _) }
     }
 }
 
-fn sleep(ticks: u64) {
+#[inline(always)]
+fn cap_get(role: u64) -> u64 {
+    let ret: u64;
+    unsafe { asm!("int 0x80", in("rax") SYS_CAP_GET, in("rdi") role, lateout("rax") ret) }
+    ret
+}
+
+#[inline(always)]
+fn brk(want: u64) -> u64 {
+    let ret: u64;
+    unsafe { asm!("int 0x80", in("rax") SYS_BRK, in("rsi") want, lateout("rax") ret) }
+    ret
+}
+
+#[inline(always)]
+fn spawn(tok: u64, name: *const u8, arg: *const u8, arglen: u64) -> u64 {
+    let ret: u64;
     unsafe {
-        asm!("int 0x80", in("rax") SYS_SLEEP, in("rsi") ticks, lateout("rax") _);
+        asm!(
+            "int 0x80",
+            in("rax") SYS_SPAWN, in("rdi") tok, in("rsi") name,
+            in("rdx") arg, in("r8") arglen, lateout("rax") ret,
+        );
     }
+    ret
+}
+
+/// 非阻塞接收：通道空立即返回 u64::MAX（规范 init §5.3 的超时轮询用）
+#[inline(always)]
+fn ipc_recv_nb(tok: u64, buf: *mut u8, len_out: *mut u64, cap_out: *mut u32) -> u64 {
+    let ret: u64;
+    unsafe {
+        asm!(
+            "int 0x80",
+            in("rax") SYS_IPC_RECV_NB, in("rdi") tok, in("rsi") buf,
+            in("rdx") len_out, in("r8") cap_out, lateout("rax") ret,
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+fn sleep(ticks: u64) {
+    unsafe { asm!("int 0x80", in("rax") SYS_SLEEP, in("rsi") ticks, lateout("rax") _) }
+}
+
+/// 写一串字节到屏幕某行（fd 映射见 rust_kernel.rs 的 SYS_WRITE 分支）
+#[inline(always)]
+fn write_out(fd: u64, s: &[u8]) {
+    unsafe {
+        asm!(
+            "int 0x80",
+            in("rax") SYS_WRITE, in("rdi") fd,
+            in("rsi") s.as_ptr(), in("rdx") s.len() as u64,
+            lateout("rax") _,
+        );
+    }
+}
+
+/// 栈上构造字符串：只用立即数逐字节写，不引用任何 .rodata 字面量
+/// （平坦二进制装载后 .rodata 的内容在本内核环境下不可靠）。
+fn stack_bytes<const N: usize>(src: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    unsafe {
+        let dst = out.as_mut_ptr();
+        let sp = src.as_ptr();
+        let n = if src.len() < N { src.len() } else { N };
+        let mut i = 0usize;
+        while i < n {
+            core::ptr::write(dst.add(i), core::ptr::read(sp.add(i)));
+            i = i.wrapping_add(1);
+        }
+    }
+    out
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    // 位置无关：字符串在栈上构造，避免编译器生成绝对地址引用
-    // （规范 §10 要求平坦二进制位置无关）。
-    let msg = [b'I', b'N', b'I', b'T'];
-    loop {
-        unsafe {
-            asm!(
-                "int 0x80",
-                in("rax") SYS_WRITE,
-                in("rdi") 6u64,
-                in("rsi") msg.as_ptr(),
-                in("rdx") msg.len(),
-                lateout("rax") _,
-            );
+    // 规范 §4：引导表第 2 项 svcmgr。名字在栈上构造。
+    let name: [u8; 7] = [b's', b'v', b'c', b'm', b'g', b'r', 0u8];
+    let empty: [u8; 1] = [0u8];
+    let tok_spawn = cap_get(3); // SPAWN 能力
+    let tok_ready = cap_get(4); // READY 端点
+
+    // 接收缓冲（规范 §10：来自 SYS_BRK）
+    let region = brk(BRK_SIZE);
+    if region == 0 || region == u64::MAX {
+        let msg: [u8; 6] = [b'N', b'O', b' ', b'B', b'R', b'K'];
+        write_out(6, &msg);
+        loop {
+            sleep(100);
         }
+    }
+    let buf = region as *mut u8;
+    let len_ptr = region.wrapping_add(48) as *mut u64;
+    let cap_ptr = region.wrapping_add(56) as *mut u32;
+
+    // 启动 svcmgr
+    let rsp0: u64;
+    unsafe { asm!("mov {}, rsp", out(reg) rsp0) };
+    let slot = spawn(tok_spawn, name.as_ptr(), empty.as_ptr(), 0);
+    let rsp1: u64;
+    unsafe { asm!("mov {}, rsp", out(reg) rsp1) };
+    {
+        // 显示 rsp0/rsp1 的差 (十六进制 4 位)
+        let dg = [b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F'];
+        let gp = dg.as_ptr();
+        let d = rsp0.wrapping_sub(rsp1);
+        let mut o = [b'?'; 4];
+        let op2 = o.as_mut_ptr();
+        unsafe {
+            core::ptr::write(op2, b'D');
+            core::ptr::write(op2.add(1), core::ptr::read(gp.add(((d >> 12) & 0xF) as usize)));
+            core::ptr::write(op2.add(2), core::ptr::read(gp.add(((d >> 8) & 0xF) as usize)));
+            core::ptr::write(op2.add(3), core::ptr::read(gp.add(((d >> 4) & 0xF) as usize)));
+            asm!("int 0x80", in("rax") SYS_WRITE, in("rdi") 8u64,
+                 in("rsi") op2, in("rdx") 4u64, lateout("rax") _);
+        }
+    }
+
+    // 等 READY（规范 §5.3：带超时）
+    let mut got = false;
+    let mut rounds = 0u32;
+    while rounds < READY_TIMEOUT_ROUNDS {
+        unsafe {
+            core::ptr::write(len_ptr, 0u64);
+            core::ptr::write(cap_ptr, 0u32);
+        }
+        if ipc_recv_nb(tok_ready, buf, len_ptr, cap_ptr) == 0 {
+            got = true;
+            break;
+        }
+        sleep(10); // 100ms
+        rounds = rounds.wrapping_add(1);
+    }
+
+    // 长度先校验再使用（规范 §9.5）；op=1 为 READY
+    let len = unsafe { core::ptr::read(len_ptr) };
+    let op = unsafe { core::ptr::read(buf) };
+    let ok = got && slot != u64::MAX && len >= 4 && op == 1;
+    let msg: [u8; 6] = if ok {
+        [b'S', b'V', b'C', b' ', b'O', b'K']
+    } else {
+        [b'S', b'V', b'C', b' ', b'E', b'R']
+    };
+    write_out(6, &msg);
+
+    // init 不退出（规范 §9.1）：持续保活
+    loop {
         sleep(100);
     }
 }
