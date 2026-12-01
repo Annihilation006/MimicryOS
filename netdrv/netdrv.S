@@ -28,6 +28,7 @@
     .set SYS_DMA_ALLOC,   22
     .set SYS_DMA_ADDR,    23
     .set SYS_CAP_GET,     27
+    .set SYS_IPC_RECV_NB, 29
     .set SYS_EXIT,        60
 
 /* ---- RTL8139 寄存器 ---- */
@@ -85,12 +86,27 @@ _start:
     je L_fail_noToken
     mov %r12d, -8(%rbp)
 
-    /* 取帧通道端点令牌 */
+    /* 取帧通道端点令牌 (RX 方向: 驱动→协议栈) */
     mov $2, %edi
     mov $SYS_CAP_GET, %eax
     int $0x80
     mov %eax, %r12d
     mov %r12d, -16(%rbp)
+
+    /* 取帧通道端点令牌 (TX 方向: 协议栈→驱动), 网络规范 4.2 的第二条单向通道 */
+    mov $5, %edi
+    mov $SYS_CAP_GET, %eax
+    int $0x80
+    mov %eax, %r12d
+    mov %r12d, L_tx_ep(%rip)
+
+    /* 重组缓冲: 协议栈→驱动 方向拼帧用 (规范: 缓冲区来自 SYS_BRK) */
+    mov $FRAME_MAX, %edi
+    mov $SYS_BRK, %eax
+    int $0x80
+    cmp $-1, %rax
+    je L_fail_noBrk
+    mov %rax, L_rx2_buf(%rip)
 
 
     /* ---- PCI 枚举: 找 10EC:8139 ---- */
@@ -203,6 +219,13 @@ L_mac_loop:
 
     /* ---- 主循环 ---- */
 L_loop:
+    /* 先收协议栈要发的帧 (TX 方向) */
+    call tx_poll
+    test %eax, %eax
+    jz 1f
+    call nic_send
+
+1:
     call nic_recv
     test %eax, %eax
     jz L_sleep
@@ -525,6 +548,138 @@ L_fw_retry:
     int $0x80
     jmp 1b
 
+/* ---- TX 方向 (协议栈→驱动): 收分片并重组, 再由 nic_send 发上网卡 ----
+ * 网络规范 4.2: 帧由一个起始片加若干后续片组成, 收到带末片标志的为止;
+ * 拼接途中收到新起始片要丢弃已拼部分; 帧长须在 60..1514 之间。
+ * 返回: eax = 帧长 (重组完成), 0 = 尚无完整帧 */
+tx_poll:
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+
+    mov L_tx_ep(%rip), %r12d
+    test %r12d, %r12d
+    jz L_tx_none
+
+    /* 非阻塞收一条 48 字节消息: rdi=端点, rsi=缓冲, rdx=长度, rcx=长度输出 */
+    mov %r12d, %edi
+    lea L_msgbuf(%rip), %rsi
+    mov $48, %edx
+    lea L_rx2_len_tmp(%rip), %rcx
+    lea L_rx2_cap_tmp(%rip), %r8
+    mov $SYS_IPC_RECV_NB, %eax
+    int $0x80
+    cmp $-1, %rax
+    je L_tx_none
+
+    /* 消息布局: kind u8 @0, flags u8 @1, len u16 @2, data[44] @4
+     * L_msgbuf 是 RIP 相对地址, 重新取一份给后面用 */
+    lea L_msgbuf(%rip), %r13
+    movzbl 0(%r13), %ebx        /* kind */
+    movzbl 1(%r13), %r14d       /* flags */
+    movzwl 2(%r13), %r15d       /* len */
+
+    cmp $1, %ebx
+    je L_tx_start
+    cmp $2, %ebx
+    je L_tx_cont
+    jmp L_tx_none               /* 控制类消息: 驱动侧暂不处理 */
+
+L_tx_start:
+    /* 新起始片: 若之前拼了一半就丢弃重来 (规范 4.2) */
+    movl $0, L_rx2_len(%rip)
+    cmp $44, %r15d
+    ja L_tx_none                /* len 必须在 1..44 */
+    test %r15d, %r15d
+    jz L_tx_none
+
+L_tx_cont:
+    mov L_rx2_buf(%rip), %rdi
+    test %rdi, %rdi
+    jz L_tx_none
+    mov L_rx2_len(%rip), %ebx    /* 已拼长度 */
+    mov %ebx, %r12d
+    add %r15d, %r12d             /* 新长度 */
+    cmp $1514, %r12d
+    ja L_tx_drop                /* 超长: 丢弃并计数 */
+    mov L_rx2_buf(%rip), %rdi
+    add %rbx, %rdi               /* dst = buf + 旧长度 */
+    lea 4(%r13), %rsi            /* src = msg + 4 */
+    mov %r15d, %ecx
+    cld
+    rep movsb
+    mov %r12d, L_rx2_len(%rip)
+
+    test %r14d, %r14d           /* flags bit0 = 末片 */
+    jz L_tx_none
+
+    /* 帧长须在 60..1514 */
+    cmp $60, %r12d
+    jb L_tx_drop
+    cmp $1514, %r12d
+    ja L_tx_drop
+    mov %r12d, %eax
+    jmp L_tx_out
+
+L_tx_drop:
+    movl $0, L_rx2_len(%rip)
+L_tx_none:
+    xor %eax, %eax
+L_tx_out:
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    ret
+
+/* ---- nic_send: 把重组好的帧写进 TX 缓冲并启动发送 ----
+ * RTL8139: 写 TSAD0 = 物理地址, TSD0 = 长度, 清 TSD0 的 OWN 位启动 */
+nic_send:
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+
+    mov %eax, %r14d             /* 帧长 */
+    mov L_tx_virt(%rip), %r13
+    test %r13, %r13
+    jz L_ns_fail
+    mov L_io_base(%rip), %r12d
+
+    /* 拷帧到 TX 缓冲 */
+    mov L_rx2_buf(%rip), %rsi
+    mov %r13, %rdi
+    mov %r14d, %ecx
+    cld
+    rep movsb
+
+    /* TSAD0 = TX 缓冲物理地址 */
+    mov %r12d, %edi
+    add $RTL_TSAD0, %edi
+    mov L_tx_phys(%rip), %rax
+    mov %eax, %esi
+    call sys_outl
+
+    /* TSD0 = 长度 (低 13 位), 写长度即启动发送 */
+    mov %r12d, %edi
+    add $RTL_TSD0, %edi
+    mov %r14d, %esi
+    call sys_outl
+
+    mov $1, %eax
+    jmp L_ns_out
+L_ns_fail:
+    xor %eax, %eax
+L_ns_out:
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    ret
+
 /* =========================================================================
  * 数据段
  * ======================================================================= */
@@ -537,6 +692,12 @@ L_tx_phys:   .quad 0
 L_tx_virt:   .quad 0
 L_buf:       .quad 0
 L_msgbuf:    .quad 0
+L_tx_ep:     .quad 0        /* 帧通道 TX 方向端点 (协议栈→驱动) */
+L_rx2_buf:   .quad 0        /* 重组缓冲: 协议栈→驱动 方向收到的整帧 */
+L_rx2_len:   .long 0        /* 已拼出的字节数 */
+L_rx2_msg:   .quad 0        /* 收消息缓冲 */
+L_rx2_len_tmp: .quad 0       /* 接收长度输出 */
+L_rx2_cap_tmp: .quad 0       /* 接收能力输出 */
 
 L_mac:       .space 6
 L_brk_base:  .quad 0     /* 内核写: 用户态堆基址 */

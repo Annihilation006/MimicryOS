@@ -897,6 +897,8 @@ extern "C" {
     fn payload_ep0_set(c: u32);
     fn hwcap_set_io(h: u32);
     fn netdrv_ep_set(c: u32);
+    fn netstack_ep() -> u32;
+    fn netstack_ep_set(c: u32);
     fn init_spawn_cap() -> u32;
     fn init_spawn_cap_set(c: u32);
     fn init_ready_ep() -> u32;
@@ -1790,6 +1792,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             let tok = match role {
                 1 => 1,
                 2 => netdrv_ep_cap(),
+                5 => netstack_ep(),
                 3 => init_spawn_cap(),
                 4 => init_ready_ep(),
                 _ => 0,
@@ -2020,6 +2023,9 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         // 帧通道端点: 驱动→协议栈 方向 (网络规范 4.2)
         let netdrv_ep = rust_cap_grant(capability::CAP_ENDPOINT, 3);
         netdrv_ep_set(netdrv_ep);
+        // 帧通道端点: 协议栈→驱动 方向 (网络规范 4.2 的第二条单向通道)
+        let netstack_ep = rust_cap_grant(capability::CAP_ENDPOINT, 4);
+        netstack_ep_set(netstack_ep);
         // 驱动服务专用堆: 从 0x3000000 起 (与用户通用堆分开, 便于回收)
         let nb: *mut u64 = core::ptr::addr_of_mut!(NETDRV_BRK_BASE);
         *nb = 0x0300_0000;

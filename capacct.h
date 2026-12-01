@@ -36,6 +36,11 @@ unsigned int mfs_ep_cli(void);
 void mfs_ep_cli_set(unsigned int c);
 unsigned int netdrv_ep(void);
 void netdrv_ep_set(unsigned int c);
+
+/* netstack_ep : 帧通道 TX 方向的端点 (协议栈→驱动), 与 netdrv_ep 分属两条单向通道
+ * (网络规范 §4.2: 接收方向驱动→协议栈, 发送方向协议栈→驱动) */
+unsigned int netstack_ep(void);
+void netstack_ep_set(unsigned int c);
 unsigned int payload_token(void);      /* ring3 载荷的帧缓冲能力令牌 */
 void payload_token_set(unsigned int c);
 unsigned int payload2_token(void);
