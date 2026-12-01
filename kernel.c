@@ -660,7 +660,7 @@ void shell(void) {
             fb_putpixel(cursor_x * 9 + i, cursor_y * 17 + 16, 0x000000);
         }
         
-        if (c == '\n') {
+        if (c == '\n' || c == '\r') {
             cmd[pos] = '\0';
             
             if (cursor_y >= 40) {
