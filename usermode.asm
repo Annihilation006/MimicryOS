@@ -136,13 +136,11 @@ syscall_int_entry:
     push r14
     push r15
     mov rbx, rsp                    ; rbx = 用户栈上的 frame 起点
-    ; frame 指针存内核栈固定槽 (栈顶下 8 字节): 每次 syscall 独立,
-    ; 避免 IRQ 嵌套 syscall 时被全局槽覆盖。
+    ; rbx 是 callee-saved 寄存器, rust_syscall_entry 会保护它,
+    ; 故 .keep 时仍可用, 无需额外存槽。
     lea rax, [rel SYSCALL_STACK]
     add rax, 16384                  ; rax = 内核栈顶
     mov rsp, rax                    ; 切到内核栈
-    sub rsp, 8                      ; 留一格存 frame 指针
-    mov [rsp], rbx                  ; 每次 syscall 独立, IRQ 嵌套不互相覆盖
     mov rdi, rbx                    ; SyscallFrame* (在用户栈上)
     mov rax, [rdi + 112]            ; 系统调用号
     cmp rax, 9
@@ -159,8 +157,7 @@ syscall_int_entry:
     mov rsp, rax                    ; yield/阻塞: 换栈切任务
     jmp .popregs
 .keep:
-    mov rbx, [rsp]                  ; 取回 frame 指针 (内核栈上, 每次 syscall 独立)
-    mov rsp, rbx                    ; 切回用户栈上的 frame
+    mov rsp, rbx                    ; rbx 仍是 frame 指针 (callee-saved)
 .popregs:
     pop r15
     pop r14

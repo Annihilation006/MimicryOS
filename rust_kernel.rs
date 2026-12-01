@@ -1433,7 +1433,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
         // fd5→行22 (网卡驱动服务), fd6→行23 (服务管理器), fd7→行24 (init),
         // fd8→行25 (内核诊断), fd9→行26 (svcmgr 诊断),
         // fd10→行27 / fd11→行28 / fd12→行29 (init 三阶段诊断)
-        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 13 {
+        if f.rax == 1 && f.rdi >= 1 && f.rdi <= 15 {
             let row = match f.rdi {
                 2 => 14,
                 3 => 20,
@@ -1444,8 +1444,10 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 8 => 25,
                 9 => 26,
                 10 => 27,
-                11 => 40,
-                12 => 41,
+                11 => 28,
+                12 => 29,
+                13 => 30,
+                14 => 31,
                 _ => 11,
             };
             let len = if f.rdx > 64 { 64 } else { f.rdx } as usize;
@@ -2145,10 +2147,10 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         // init.bin 是位置无关平坦二进制, 用与 hello/argv 相同的 ELF 包装
         // 走 tmpfs → ELF 解析 → ring3 装载链路, 不依赖 .bss。
         {
-            static mut INIT_IMG: [u8; 1024] = [0; 1024];
+            static mut INIT_IMG: [u8; 4096] = [0; 4096];
             let ip = core::ptr::addr_of_mut!(INIT_IMG) as *mut u8;
             let ilen = elfprog::build_image_code(
-                core::slice::from_raw_parts_mut(ip, 1024),
+                core::slice::from_raw_parts_mut(ip, 4096),
                 0x0040_0000,
                 include_bytes!("init/init.bin"),
             );
