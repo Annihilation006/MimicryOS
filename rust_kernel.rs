@@ -46,6 +46,7 @@ mod syscall;
 mod userland;
 #[path = "userland2.rs"]
 mod userland2;
+mod userland6;
 #[path = "userland3.rs"]
 mod userland3;
 #[path = "userland4.rs"]
@@ -900,6 +901,10 @@ extern "C" {
     fn init_spawn_cap_set(c: u32);
     fn init_ready_ep() -> u32;
     fn init_ready_ep_set(c: u32);
+    fn mfs_ep_srv() -> u32;
+    fn mfs_ep_srv_set(c: u32);
+    fn mfs_ep_cli() -> u32;
+    fn mfs_ep_cli_set(c: u32);
     fn hw_range_add(base: u16, mask: u16) -> u32;
     fn hw_range_allows(group: u32, port: u16) -> i32;
     fn task_has_ioport(task: u8) -> i32;
@@ -1090,6 +1095,13 @@ unsafe fn spawn_mfs_app() -> u64 {
     patch_user_region(MFS_TOKEN);
     // MFS 的能力令牌: 内核写进令牌页 (用户态按固定地址取)
     core::ptr::write_volatile(MFS_TOKEN as *mut u32, mfs_cap());
+    // MFS 服务端自己的 IPC 端点 (令牌页), 客户端端点在 MFSCLI 令牌页
+    const MFS_EP_TOKEN: u64 = 0x003F_F008;
+    const MFSCLI_TOKEN: u64 = 0x003F_F00C;
+    patch_user_region(MFS_EP_TOKEN);
+    patch_user_region(MFSCLI_TOKEN);
+    core::ptr::write_volatile(MFS_EP_TOKEN as *mut u32, mfs_ep_srv());
+    core::ptr::write_volatile(MFSCLI_TOKEN as *mut u32, mfs_ep_cli());
 
     // 栈离 .data 尾部 (0x40BFE0) 留足 ~460KB 余量, 避免下溢踩数据区
     let stk = 0x48_0000u64;
@@ -2024,6 +2036,23 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         // init 的 READY 端点 (规范 I5): 动态创建一条通道, 令牌经 SYS_CAP_GET(4)
         // 交给 init, 也写进 svcmgr 令牌页让其回送 READY。
         init_ready_ep_set(rust_ep_create(0));
+        // MFS 文件系统服务的 IPC 端点对 (规范 init §4: fs 在引导表内, 常驻服务):
+        // 一条新通道, 两端各持一个端点能力 —— 服务端端写 MFS 令牌页,
+        // 客户端端写新的 MFSCLI 令牌页, 供用户态快照工具等发起请求。
+        {
+            let e = rust_ep_create(0);
+            if e != 0 {
+                let cid = match caps_opt() {
+                    Some(c) => match (*c).lookup(e) {
+                        Some((_t, id)) => id,
+                        None => 0,
+                    },
+                    None => 0,
+                };
+                mfs_ep_srv_set(e);
+                mfs_ep_cli_set(rust_cap_grant(capability::CAP_ENDPOINT, cid));
+            }
+        }
         vmo_init(); // 共享内存池上线
         // 帧缓冲参数从 bootboot 抄 (fb_ptr@0x28, scanline/width/height)
         let bb = &*(0xffff_ffff_ffe0_0000usize as *const u8);
@@ -2123,6 +2152,11 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         let ec = (*s).spawn_user(userland5::echo_start as u64, userland5::stack_top());
         if ec.is_none() {
             return -6;
+        }
+        // 快照命令客户端 (1.0 scope 第 3 项): 经 IPC 向 MFS 服务发 MFS_IPC_SNAP_*
+        let sn = (*s).spawn_user(userland6::snap_start as u64, userland6::stack_top());
+        if sn.is_none() {
+            return -7;
         }
         if a.is_none() || b.is_none() || c.is_none() || d.is_none() || e5.is_none() || c2.is_none()
         {

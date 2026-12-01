@@ -27,6 +27,13 @@ int hw_range_allows(unsigned int group, unsigned short port);
  * netdrv_ep : 网卡驱动服务的帧通道端点令牌 */
 unsigned int mfs_cap(void);
 void mfs_cap_set(unsigned int c);
+
+/* mfs_ep_srv / mfs_ep_cli : MFS 文件系统服务的 IPC 端点对 (同通道两端)。
+ * srv 端写 MFS 服务端令牌页, cli 端写 MFSCLI 令牌页供用户态客户端使用。 */
+unsigned int mfs_ep_srv(void);
+void mfs_ep_srv_set(unsigned int c);
+unsigned int mfs_ep_cli(void);
+void mfs_ep_cli_set(unsigned int c);
 unsigned int netdrv_ep(void);
 void netdrv_ep_set(unsigned int c);
 unsigned int payload_token(void);      /* ring3 载荷的帧缓冲能力令牌 */

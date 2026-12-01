@@ -32,12 +32,16 @@ typedef __int64 (*sys_call_fn)(__int64, __int64, __int64, __int64, __int64);
 #define sys_call ((sys_call_fn)sys_call_code)
 
 #define SYS_WRITE   1
+#define SYS_IPC_SEND 4
+#define SYS_IPC_RECV 5
 #define SYS_BRK     15
 #define SYS_BLKRD   17
 #define SYS_BLKWR   18
 #define SYS_EXIT    60
 
 #define TOKEN_ADDR  0x3FF000UL
+#define EP_TOKEN_ADDR 0x3FF008UL   /* 本服务自己的 IPC 端点令牌 (内核写) */
+#define MFS_SHM_MAX   65536U       /* 请求携带的共享内存上限 */
 #define LBA_BASE    20000UL
 #define FS_BLOCKS   512U
 
@@ -211,6 +215,62 @@ void mfs_main(void)
     mfs_close(fd);
 
     say("MFS RING3 OK");
+
+    /* ---- 常驻服务循环 (规范 init §4: fs 在引导表内, 常驻待命) ----
+     * 自检通过后不退出, 改为接收 IPC 请求: 客户端经 MFSCLI 令牌页拿到
+     * 另一端点, 把 48 字节请求发来, 这里交给 mfs_ipc_handle 处理并回包。
+     * 快照命令 (MFS_IPC_SNAP_*) 由此接入实际运行流程。 */
+    {
+        struct mfs_req req;
+        struct mfs_resp resp;
+        unsigned char msg[64];
+        unsigned long long len_out = 0;
+        unsigned int cap_out = 0;
+        unsigned int ep = *(volatile unsigned int*)EP_TOKEN_ADDR;
+        unsigned char* shm;
+        unsigned long long shm_size;
+
+        if (ep == 0U) { say("MFS NO EP"); goto out; }
+        shm = (unsigned char*)sys_call(SYS_BRK, (__int64)MFS_SHM_MAX, 0, 0, 0);
+        shm_size = (unsigned long long)MFS_SHM_MAX;
+        if ((unsigned long long)(__int64)shm == 0xFFFFFFFFFFFFFFFFULL) {
+            say("MFS NO SHM"); goto out;
+        }
+
+        for (;;) {
+            int r;
+            __int64 got = sys_call(SYS_IPC_RECV, (__int64)ep,
+                                   (__int64)(unsigned long long)msg,
+                                   (__int64)sizeof(msg),
+                                   (__int64)(unsigned long long)&len_out);
+            if (got == 0) {
+                /* 收到一条 48 字节请求 */
+                unsigned int i = 0;
+                unsigned int n = (unsigned int)len_out;
+                if (n > sizeof(req)) n = sizeof(req);
+                while (i < n) { req.inline_buf[i] = 0U; i++; }
+                /* 请求体按小端逐字节拷入结构体 (避免依赖 memcpy) */
+                {
+                    unsigned char* src = msg;
+                    unsigned char* dst = (unsigned char*)&req;
+                    unsigned int k = 0;
+                    while (k < n) { dst[k] = src[k]; k++; }
+                }
+                r = mfs_ipc_handle(&req, &resp, shm, (unsigned int)shm_size);
+                (void)r;
+                /* 应答 48 字节回发 */
+                {
+                    unsigned char* src = (unsigned char*)&resp;
+                    unsigned char* dst = msg;
+                    unsigned int k = 0;
+                    while (k < sizeof(resp) && k < sizeof(msg)) { dst[k] = src[k]; k++; }
+                }
+                sys_call(SYS_IPC_SEND, (__int64)ep,
+                         (__int64)(unsigned long long)msg,
+                         (__int64)sizeof(msg), 0);
+            }
+        }
+    }
 
 out:
     sys_call(SYS_EXIT, 0, 0, 0, 0);

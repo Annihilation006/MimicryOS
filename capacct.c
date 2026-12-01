@@ -15,10 +15,17 @@ static unsigned int netdrv_ep_c;
 static unsigned int init_spawn_c;
 static unsigned int init_ready_ep_c;
 static unsigned int mfs_cap_v;
+static unsigned int mfs_ep_srv_c, mfs_ep_cli_c;
 static unsigned int payload_tok, payload2_tok, payload3_tok, ep_q_tok, ep_r_tok, ep0_tok;
 
 unsigned int mfs_cap(void) { return mfs_cap_v; }
 void mfs_cap_set(unsigned int c) { mfs_cap_v = c; }
+/* MFS 文件系统服务的 IPC 端点对 (同一条通道的两端):
+ * srv = 服务端持有的一端, cli = 客户端 (用户态工具) 持有的一端 */
+unsigned int mfs_ep_srv(void) { return mfs_ep_srv_c; }
+void mfs_ep_srv_set(unsigned int c) { mfs_ep_srv_c = c; }
+unsigned int mfs_ep_cli(void) { return mfs_ep_cli_c; }
+void mfs_ep_cli_set(unsigned int c) { mfs_ep_cli_c = c; }
 unsigned int netdrv_ep(void) { return netdrv_ep_c; }
 void netdrv_ep_set(unsigned int c) { netdrv_ep_c = c; }
 unsigned int payload_token(void) { return payload_tok; }
