@@ -133,6 +133,10 @@ svcmgr/ring3.bin: svcmgr/ring3.asm
 uapp/hello.bin: uapp/hello.asm
 	$(ASM) -f bin $< -o $@
 
+# syscall 压力测试程序 (连续 N 次 SYS_SLEEP), 用于排查多轮 syscall 稳定性
+uapp/stress.bin: uapp/stress.asm
+	$(ASM) -f bin $< -o $@
+
 uapp/argv.bin: uapp/argv.asm
 	$(ASM) -f bin $< -o $@
 
