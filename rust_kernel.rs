@@ -1161,6 +1161,31 @@ unsafe fn spawn_netdrv_app() -> u64 {
     }
 }
 
+// netstack.bin = 协议栈服务进程的平坦二进制 (网络规范 §8)。
+// 端点不写进镜像: 协议栈用 SYS_CAP_GET role 5/2 从内核能力系统取 (规范 N5)。
+// 运行基址放在 netdrv 之后, 与 MFS 的装载窗口分开。
+const NETSTACK_RUN: u64 = 0x0042_0000;
+const NETSTACK_STACK: u64 = 0x0046_0000;
+
+unsafe fn spawn_netstack_app() -> u64 {
+    let blob: &[u8] = include_bytes!("net/netstack.bin");
+    if blob.is_empty() {
+        return u64::MAX;
+    }
+    patch_user_region(NETSTACK_RUN);
+    patch_user_region(NETSTACK_STACK - 8);
+    let dst: *mut u8 = NETSTACK_RUN as *mut u8;
+    core::ptr::copy_nonoverlapping(blob.as_ptr(), dst, blob.len());
+    let s: *mut task::Scheduler = core::ptr::addr_of_mut!(SCHED);
+    match (*s).spawn_user(NETSTACK_RUN, NETSTACK_STACK) {
+        Some(i) => {
+            (*s).set_irq_top(i, irq_top_for(i));
+            i as u64
+        }
+        None => u64::MAX,
+    }
+}
+
 unsafe fn spawn_elf_image(bin: &[u8], arg: &[u8], parent: usize) -> u64 {
     let dbg = core::ptr::addr_of_mut!(SPAWN_DBG);
     *dbg = 0;
@@ -1792,7 +1817,9 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
             let tok = match role {
                 1 => 1,
                 2 => netdrv_ep_cap(),
-                5 => netstack_ep(),
+                5 => netstack_ep(),   // 驱动侧取 TX 通道端点
+                6 => netstack_ep(),   // 协议栈侧取 TX 通道端点 (同一通道另一端)
+                7 => netdrv_ep_cap(), // 协议栈侧取 RX 通道端点
                 3 => init_spawn_cap(),
                 4 => init_ready_ep(),
                 _ => 0,

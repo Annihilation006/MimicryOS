@@ -35,7 +35,7 @@ typedef struct {
     /* 响应体由调用方提供的缓冲承载（stack 内不动态分配） */
 } net_http_result;
 
-typedef struct {
+typedef struct net_stack {
     net_platform plat;
     uint8_t  mac[6];
     uint8_t  ip[4];
@@ -55,6 +55,8 @@ typedef struct {
     net_reassembler rx;
     /* TCP 控制块（v1 单连接，规范 6 节并发上限可后续扩展） */
     net_tcp_pcb tcp;
+    /* TCP 发送回调上下文: 放结构体内, 避免静态存储 (规范 §8 不依赖 .bss) */
+    struct { struct net_stack* s; } tcp_ctx;
     /* 待处理的 DNS 查询（HTTP 用） */
     net_dns  dns_q;
     uint8_t  dns_ip[4];

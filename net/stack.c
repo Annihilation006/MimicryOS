@@ -214,11 +214,10 @@ int net_stack_http_get(net_stack* s, const char* host, const char* path,
     /* 2) TCP 连接（规范 5.1 客户端） */
     uint16_t port = (uint16_t)(49152 + (s->plat.rand(s->plat.ctx) & 0x0FFFu));
     uint32_t iss = s->plat.rand(s->plat.ctx);
-    /* 回调上下文：用 tcp.user_ctx 风格——这里复用一个静态 wrapper */
-    static tcp_ctx g_ctx;
-    g_ctx.s = s;
+    /* 回调上下文: 放在 net_stack 内 (不依赖静态存储, 规范 §8) */
+    s->tcp_ctx.s = s;
     s->tcp.send_fn = stack_tcp_send;
-    s->tcp.send_ctx = &g_ctx;
+    s->tcp.send_ctx = &s->tcp_ctx;
     memcpy(s->tcp.remote_ip, s->dns_ip, 4);
     s->tcp.local_port = port;
     s->tcp.remote_port = 80;

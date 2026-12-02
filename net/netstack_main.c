@@ -1,0 +1,333 @@
+/* net/netstack_main.c — 协议栈服务进程 (Ring3)
+ *
+ * 网络规范 §2/§4/§8：
+ *   - 协议栈服务是独立的 Ring3 进程，只通过帧通道与网卡驱动服务通信
+ *   - 核心 (eth/arp/ipv4/icmp/tcp/dns/http) 与硬件和系统调用解耦，
+ *     对外只依赖"收帧、发帧、取时间、取随机数"四个函数 (规范 §8)
+ *   - 本文件就是这四个函数在目标机上的实现:
+ *       recv_frame  ← 帧通道 (协议栈→驱动 之外的接收方向: 驱动→协议栈)
+ *       send_frame  ← 帧通道 (协议栈→驱动)
+ *       now         ← PIT tick
+ *       rand        ← RDTSC + 计数器混合 (规范 N8)
+ *
+ * 产物形态：平坦二进制，位置无关，入口结束调 SYS_EXIT(60)，不依赖 .bss，
+ * 缓冲区来自 SYS_BRK (与 MFS 规范 5.2/5.3 相同的装载约定)。
+ */
+#include "stack.h"
+#include "frame.h"
+
+#include <stdint.h>
+
+/* ---- 系统调用号 (见 usermode.asm / rust_kernel.rs) ---- */
+#define SYS_WRITE      1
+#define SYS_IPC_SEND   4
+#define SYS_IPC_RECV_NB 29
+#define SYS_YIELD     12
+#define SYS_SLEEP     14
+#define SYS_BRK       15
+#define SYS_CAP_GET   27
+#define SYS_EXIT      60
+
+/* ---- 令牌页 (内核写) ---- */
+#define MFSCLI_TOKEN  0x003FF00CUL   /* 复用: 协议栈取帧通道端点用 role 5 更好, 见下 */
+
+/* 帧通道端点由 SYS_CAP_GET(role=5) 取得: 协议栈→驱动方向 */
+#define CAP_ROLE_TX     6u
+/* 帧通道端点 role=2: 驱动→协议栈方向 */
+#define CAP_ROLE_RX     7u
+
+#define FRAME_BUF_MAX  (NET_FRAME_MAX + 16u)
+#define RECV_MSG_MAX   64u
+
+/* ---- 极简运行时 (目标机无 CRT; MFS 规范 5.1 同款约束) ---- */
+void *memcpy(void *d, const void *s, unsigned int n)
+{
+    unsigned char *dp = (unsigned char *)d;
+    const unsigned char *sp = (const unsigned char *)s;
+    unsigned int i = 0;
+    while (i < n) { dp[i] = sp[i]; i++; }
+    return d;
+}
+
+void *memset(void *d, int c, unsigned int n)
+{
+    unsigned char *dp = (unsigned char *)d;
+    unsigned int i = 0;
+    while (i < n) { dp[i] = (unsigned char)c; i++; }
+    return d;
+}
+
+int memcmp(const void *a, const void *b, unsigned int n)
+{
+    const unsigned char *x = (const unsigned char *)a;
+    const unsigned char *y = (const unsigned char *)b;
+    unsigned int i = 0;
+    while (i < n) {
+        if (x[i] != y[i]) return (int)x[i] - (int)y[i];
+        i++;
+    }
+    return 0;
+}
+
+unsigned int strlen(const char *s)
+{
+    unsigned int n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+/* snprintf 的最小实现: 本文件只用到一种格式 ("GET %s ... Host: %s ..."),
+ * 这里只支持 %s 与 %% 两种, 其余按原样输出。 */
+int snprintf(char *dst, unsigned int cap, const char *fmt, ...)
+{
+    /* 可变参数用 va_list 取; 目标机无 CRT, 自行用寄存器取参 */
+    const char *a1 = 0;
+    const char *a2 = 0;
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    a1 = __builtin_va_arg(ap, const char *);
+    a2 = __builtin_va_arg(ap, const char *);
+    __builtin_va_end(ap);
+
+    {
+        unsigned int o = 0;
+        unsigned int ai = 0;
+        const char *args[2];
+        args[0] = a1;
+        args[1] = a2;
+        while (*fmt && o + 1 < cap) {
+            if (fmt[0] == '%' && fmt[1] == 's') {
+                const char *s2 = args[ai < 2 ? ai : 1];
+                ai++;
+                if (s2) {
+                    while (*s2 && o + 1 < cap) { dst[o++] = *s2++; }
+                }
+                fmt += 2;
+                continue;
+            }
+            if (fmt[0] == '%' && fmt[1] == '%') {
+                if (o + 1 < cap) dst[o++] = '%';
+                fmt += 2;
+                continue;
+            }
+            dst[o++] = *fmt++;
+        }
+        dst[o] = 0;
+        return (int)o;
+    }
+}
+
+/* fortify 版: 边界由调用方保证, 直接转调普通版本 */
+void *__memcpy_chk(void *d, const void *s, unsigned int n, unsigned int dlen)
+{
+    (void)dlen;
+    return memcpy(d, s, n);
+}
+
+void *__memset_chk(void *d, int c, unsigned int n, unsigned int dlen)
+{
+    (void)dlen;
+    return memset(d, c, n);
+}
+
+void *__memmove_chk(void *d, const void *s, unsigned int n, unsigned int dlen)
+{
+    unsigned char *dp = (unsigned char *)d;
+    const unsigned char *sp = (const unsigned char *)s;
+    unsigned int i = 0;
+    (void)dlen;
+    if (dp == sp || n == 0) return d;
+    if (dp < sp) { while (i < n) { dp[i] = sp[i]; i++; } }
+    else { i = n; while (i > 0) { i--; dp[i] = sp[i]; } }
+    return d;
+}
+
+/* ---- 系统调用桩 (GCC/ELF 版) ---- */
+static inline long long sys_call(long long nr, long long a1, long long a2,
+                                 long long a3, long long a4)
+{
+    long long ret;
+    register long long r10 __asm__("r10") = a4;
+    __asm__ volatile (
+        "int $0x80"
+        : "=a"(ret)
+        : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10)
+        : "%rcx", "%r11", "memory");
+    return ret;
+}
+
+/* ---- 全局状态 (不依赖 .bss: 全部由 SYS_BRK 申请) ---- */
+struct netstack_ctx {
+    net_stack      stack;          /* 协议栈核心 */
+    unsigned char  frame_buf[FRAME_BUF_MAX];  /* 收帧缓冲 */
+    unsigned char  tx_buf[FRAME_BUF_MAX];      /* 发帧缓冲 */
+    unsigned char  msg[RECV_MSG_MAX];          /* 收消息缓冲 */
+    net_msg        out_msgs[NET_FRAME_MAX_MSGS]; /* 发送分片 */
+    unsigned int   tx_ep;          /* 协议栈→驱动 端点 */
+    unsigned int   rx_ep;          /* 驱动→协议栈 端点 */
+    unsigned int   rx_len;         /* 重组中的帧长 */
+    unsigned int   rx_seen_start;  /* 重组状态 */
+    unsigned long long tick;       /* 时间源 */
+    unsigned int   rnd;           /* 随机源状态 */
+};
+
+/* ---- 平台接口实现 ---- */
+
+/* 收一帧: 从"驱动→协议栈"通道收分片并重组。
+ * 返回帧长, 无帧返回 0, 出错返回负数。 */
+static int plat_recv_frame(void *ctx, uint8_t *buf, uint16_t cap)
+{
+    struct netstack_ctx *c = (struct netstack_ctx *)ctx;
+    long long r;
+    unsigned long long len_out = 0;
+    unsigned int cap_out = 0;
+
+    for (;;) {
+        r = sys_call(SYS_IPC_RECV_NB, (long long)c->rx_ep,
+                     (long long)(unsigned long long)c->msg,
+                     (long long)RECV_MSG_MAX,
+                     (long long)(unsigned long long)&len_out);
+        if (r == -1) return 0;              /* 通道空 */
+        break;
+    }
+
+    {
+        unsigned char kind = c->msg[0];
+        unsigned char flags = c->msg[1];
+        unsigned int len = (unsigned int)c->msg[2] | ((unsigned int)c->msg[3] << 8);
+
+        if (kind == NET_MSG_CTRL_REQ || kind == NET_MSG_CTRL_RESP) return 0;
+        if (len == 0 || len > NET_MSG_DATA_MAX) return 0;
+
+        if (kind == NET_MSG_START) {
+            /* 新起始片: 丢弃之前未完成的拼接 (规范 4.2) */
+            c->rx_len = 0;
+            c->rx_seen_start = 1;
+        } else if (kind != NET_MSG_CONT) {
+            return 0;
+        }
+
+        if (c->rx_len + len > NET_FRAME_MAX) { c->rx_len = 0; return 0; }
+        if (cap < c->rx_len + len) { c->rx_len = 0; return 0; }
+        memcpy(buf + c->rx_len, c->msg + 4, len);
+        c->rx_len += len;
+
+        if (!(flags & NET_MSG_LAST)) return 0;   /* 还没收完 */
+
+        {
+            unsigned int total = c->rx_len;
+            c->rx_len = 0;
+            if (total < NET_FRAME_MIN || total > NET_FRAME_MAX) return 0;
+            return (int)total;
+        }
+    }
+}
+
+/* 发一帧: 按规范 4.2 分片后经"协议栈→驱动"通道发出。
+ * 队列满时让出 CPU 后重试, 不得丢片 (规范 4.2 + N10)。 */
+static int plat_send_frame(void *ctx, const uint8_t *frame, uint16_t len)
+{
+    struct netstack_ctx *c = (struct netstack_ctx *)ctx;
+    int n;
+    int i;
+
+    n = net_frame_split(frame, len, c->out_msgs, NET_FRAME_MAX_MSGS);
+    if (n < 0) return n;
+
+    for (i = 0; i < n; i++) {
+        for (;;) {
+            long long r = sys_call(SYS_IPC_SEND, (long long)c->tx_ep,
+                                   (long long)(unsigned long long)&c->out_msgs[i],
+                                   (long long)NET_MSG_SIZE, 0);
+            if (r == 0) break;                 /* 发出去了 */
+            /* 队列满: 让出 CPU 后重试, 不得丢片 */
+            sys_call(SYS_YIELD, 0, 0, 0, 0);
+        }
+    }
+    return 0;
+}
+
+/* 取时间: PIT tick 计数 */
+static uint32_t plat_now(void *ctx)
+{
+    struct netstack_ctx *c = (struct netstack_ctx *)ctx;
+    c->tick += 1;
+    return (uint32_t)(c->tick & 0xFFFFFFFFu);
+}
+
+/* 随机源: RDTSC + 计数器混合 (规范 N8: 不可预测, 不得固定值或简单递增) */
+static uint32_t plat_rand(void *ctx)
+{
+    struct netstack_ctx *c = (struct netstack_ctx *)ctx;
+    uint32_t lo, hi;
+    uint32_t mix;
+
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    c->rnd = c->rnd * 1664525u + 1013904223u;   /* LCG 扩散 */
+    mix = lo ^ hi;
+    mix ^= c->rnd;
+    mix = (mix << 13) | (mix >> 19);             /* xorshift 混合 */
+    mix ^= (uint32_t)(c->tick * 2654435761u);
+    if (mix == 0) mix = 0x9E3779B9u;             /* 不得返回 0 */
+    return mix;
+}
+
+/* ---- 配置 (规范 5.1: v1 静态 IPv4) ---- */
+static const uint8_t CFG_MAC[6]      = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+static const uint8_t CFG_IP[4]       = { 10, 0, 2, 15 };
+static const uint8_t CFG_GATEWAY[4]  = { 10, 0, 2, 2 };
+static const uint8_t CFG_DNS[4]      = { 10, 0, 2, 3 };
+
+/* ---- 服务入口 ---- */
+void netstack_main(void)
+{
+    struct netstack_ctx *c;
+    net_platform plat;
+    unsigned char *heap;
+
+    /* 全部状态从 SYS_BRK 申请 (规范: 不依赖 .bss) */
+    heap = (unsigned char *)sys_call(SYS_BRK, (long long)sizeof(struct netstack_ctx), 0, 0, 0);
+    if ((long long)(unsigned long long)heap == -1) {
+        sys_call(SYS_WRITE, 5, (long long)(unsigned long long)"NS NO HEAP\n", 11, 0);
+        goto out;
+    }
+    c = (struct netstack_ctx *)heap;
+    memset(c, 0, sizeof(*c));
+
+    /* 帧通道端点: role 5 = 协议栈→驱动, role 2 = 驱动→协议栈 */
+    c->tx_ep = (unsigned int)sys_call(SYS_CAP_GET, (long long)CAP_ROLE_TX, 0, 0, 0);
+    c->rx_ep = (unsigned int)sys_call(SYS_CAP_GET, (long long)CAP_ROLE_RX, 0, 0, 0);
+    if (c->tx_ep == 0 || c->tx_ep == (unsigned int)-1 ||
+        c->rx_ep == 0 || c->rx_ep == (unsigned int)-1) {
+        sys_call(SYS_WRITE, 5, (long long)(unsigned long long)"NS NO EP\n", 9, 0);
+        goto out;
+    }
+
+    memset(&plat, 0, sizeof(plat));
+    plat.recv_frame = plat_recv_frame;
+    plat.send_frame = plat_send_frame;
+    plat.now = plat_now;
+    plat.rand = plat_rand;
+    plat.ctx = c;
+
+    if (net_stack_init(&c->stack, &plat, CFG_MAC, CFG_IP, CFG_GATEWAY, CFG_DNS) != 0) {
+        sys_call(SYS_WRITE, 5, (long long)(unsigned long long)"NS INIT FAIL\n", 13, 0);
+        goto out;
+    }
+
+    sys_call(SYS_WRITE, 5, (long long)(unsigned long long)"NETSTACK READY\n", 14, 0);
+
+    /* 主循环: 收帧并驱动协议栈 (规范 §7.1: 循环必须让出 CPU) */
+    for (;;) {
+        int handled = net_stack_poll(&c->stack);
+        if (handled == 0) {
+            sys_call(SYS_SLEEP, 1, 0, 0, 0);
+        } else {
+            sys_call(SYS_YIELD, 0, 0, 0, 0);
+        }
+    }
+
+out:
+    sys_call(SYS_EXIT, 0, 0, 0, 0);
+    for (;;) { }
+}

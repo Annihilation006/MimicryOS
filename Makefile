@@ -112,6 +112,10 @@ ioport.o: ioport.S
 netdrv/netdrv.bin: netdrv/netdrv.S
 	$(MAKE) -C netdrv
 
+# 协议栈服务进程 (C): 平坦二进制, 网络规范 §8
+net/netstack.bin: net/netstack_main.c net/stack.c net/eth.c net/tcp.c net/dns.c net/frame.c net/netstack.ld net/build_netstack.sh
+	CC=$(CROSS_CC) OBJCOPY=$(CROSS_OBJCOPY) sh net/build_netstack.sh
+
 # init 用户态引导程序 (Rust no_std): 平坦二进制, init 规范 §10。
 # 内联构建 (不递归 make): 消除嵌套 make 与主构建并发时的临时文件竞争,
 # 且 rustc 的 init/rs/ring3.o 与内核 rust_kernel.o 各自独立输出。

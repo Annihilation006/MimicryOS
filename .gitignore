@@ -15,4 +15,7 @@ uapp/*.bin
 netdrv/*.o
 netdrv/*.elf
 netdrv/*.bin
+net/*.o
+net/*.elf
+net/netstack.bin
 boot/
