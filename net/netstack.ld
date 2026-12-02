@@ -4,7 +4,7 @@
 ENTRY(netstack_main)
 SECTIONS {
   . = 0;
-  .text : { *(.text .text.*) }
+  .text : { KEEP(*(.text.netstack_main)) *(.text .text.*) }
   .rodata : { *(.rodata .rodata.*) }
   .data : { *(.data .data.*) }
   /DISCARD/ : { *(.bss .bss.*) *(.comment) *(.note*) *(.eh_frame*) }

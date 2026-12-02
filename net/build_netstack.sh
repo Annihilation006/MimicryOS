@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 CC=${CC:-x86_64-linux-gnu-gcc}
 OBJCOPY=${OBJCOPY:-x86_64-linux-gnu-objcopy}
 OUT=${1:-netstack.bin}
-CFLAGS="-std=gnu99 -O1 -Wall -Wextra -fno-stack-protector -fno-builtin -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
+CFLAGS="-std=gnu99 -O1 -Wall -Wextra -fno-stack-protector -fno-builtin -ffunction-sections -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
 
 $CC $CFLAGS -c frame.c      -o /tmp/ns_frame.o
 $CC $CFLAGS -c eth.c        -o /tmp/ns_eth.o
