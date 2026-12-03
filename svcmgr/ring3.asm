@@ -1,15 +1,20 @@
 ; svcmgr/ring3.asm — 服务管理器 Ring3 引导组件（NASM Intel 语法）
 ; init 规范引导表第 2 项。启动后向 init 的端点发 READY（48 字节, op=1）。
-; 令牌页 0x3FD004 存 init 端点令牌（内核写入）。
 BITS 64
 
 %define SYS_IPC_SEND 4
 %define SYS_SLEEP   14
 %define SYS_EXIT    60
+%define SYS_CAP_GET 27
+%define ROLE_READY_EP 4
 
 start:
-    ; 读 init 端点令牌
-    mov eax, [0x003FD004]
+    ; 端点令牌经能力系统取 (角色 4 = init 的 READY 端点)
+    mov eax, SYS_CAP_GET
+    mov edi, ROLE_READY_EP
+    int 0x80
+    cmp rax, -1
+    je .fail
     test eax, eax
     jz .fail
     mov r12d, eax

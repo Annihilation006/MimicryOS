@@ -28,6 +28,9 @@
 #define SYS_CAP_GET   27
 #define SYS_EXIT      60
 
+/* fd15 -> 屏幕第 32 行 (专用行, 不与网卡驱动 fd5/行22、快照客户端 fd13/行30 抢) */
+#define NS_LOG_FD     15
+
 /* ---- 令牌页 (内核写) ---- */
 #define MFSCLI_TOKEN  0x003FF00CUL   /* 复用: 协议栈取帧通道端点用 role 5 更好, 见下 */
 
@@ -288,7 +291,7 @@ void netstack_main(void)
     /* 全部状态从 SYS_BRK 申请 (规范: 不依赖 .bss) */
     heap = (unsigned char *)sys_call(SYS_BRK, (long long)sizeof(struct netstack_ctx), 0, 0, 0);
     if ((long long)(unsigned long long)heap == -1) {
-        sys_call(SYS_WRITE, 5, (long long)(unsigned long long)"NS NO HEAP\n", 11, 0);
+        sys_call(SYS_WRITE, NS_LOG_FD, (long long)(unsigned long long)"NS NO HEAP\n", 11, 0);
         goto out;
     }
     c = (struct netstack_ctx *)heap;
@@ -299,7 +302,7 @@ void netstack_main(void)
     c->rx_ep = (unsigned int)sys_call(SYS_CAP_GET, (long long)CAP_ROLE_RX, 0, 0, 0);
     if (c->tx_ep == 0 || c->tx_ep == (unsigned int)-1 ||
         c->rx_ep == 0 || c->rx_ep == (unsigned int)-1) {
-        sys_call(SYS_WRITE, 5, (long long)(unsigned long long)"NS NO EP\n", 9, 0);
+        sys_call(SYS_WRITE, NS_LOG_FD, (long long)(unsigned long long)"NS NO EP\n", 9, 0);
         goto out;
     }
 
@@ -311,11 +314,11 @@ void netstack_main(void)
     plat.ctx = c;
 
     if (net_stack_init(&c->stack, &plat, CFG_MAC, CFG_IP, CFG_GATEWAY, CFG_DNS) != 0) {
-        sys_call(SYS_WRITE, 5, (long long)(unsigned long long)"NS INIT FAIL\n", 13, 0);
+        sys_call(SYS_WRITE, NS_LOG_FD, (long long)(unsigned long long)"NS INIT FAIL\n", 13, 0);
         goto out;
     }
 
-    sys_call(SYS_WRITE, 5, (long long)(unsigned long long)"NETSTACK READY\n", 14, 0);
+    sys_call(SYS_WRITE, NS_LOG_FD, (long long)(unsigned long long)"NETSTACK READY\n", 14, 0);
 
     /* 主循环: 收帧并驱动协议栈 (规范 §7.1: 循环必须让出 CPU) */
     for (;;) {

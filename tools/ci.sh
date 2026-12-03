@@ -6,7 +6,13 @@
 set -u
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
-MKBOOTIMG="${MKBOOTIMG:-$HOME/bootboot-master/mkbootimg/mkbootimg}"
+MKBOOTIMG="${MKBOOTIMG:-}"
+if [ -z "$MKBOOTIMG" ]; then
+    for c in "$HOME/bootboot-master/mkbootimg/mkbootimg" /tmp/bootboot/mkbootimg/mkbootimg; do
+        [ -x "$c" ] && MKBOOTIMG="$c" && break
+    done
+fi
+[ -n "$MKBOOTIMG" ] || MKBOOTIMG="$(command -v mkbootimg || true)"
 SHOT=/tmp/mimicry_ci_shot.ppm
 FAIL=0
 
@@ -126,6 +132,45 @@ print('init 行23 亮像素:', n)
 # fd6→行23, 4 字符 INIT 约 128 亮像素; 无输出时接近 0
 sys.exit(0 if n > 60 else 1)
 PYEOF
+fi
+
+# 网卡场景: 帧通道 + init 闭环必须在有 NIC 时同样成立
+# (两条单向帧通道占通道 3/4, 动态端点必须避开, 否则 READY 会被帧流量吞掉)
+if [ "$FAIL" -eq 0 ] && qemu-system-x86_64 -device help 2>/dev/null | grep -q rtl8139; then
+    echo "-- [extra] 网卡场景检查 (RTL8139) --"
+    NSHOT=/tmp/mimicry_ci_nic.ppm
+    rm -f "$NSHOT"
+    ( sleep 20; echo "screendump $NSHOT"; sleep 2; echo quit ) | \
+        timeout 45 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
+        -device rtl8139,netdev=n1 -netdev user,id=n1 \
+        -display none -monitor stdio >/dev/null 2>&1
+    if [ -f "$NSHOT" ]; then
+        python3 tools/decode_row.py "$NSHOT" font.psf 21 22 23 32 || FAIL=1
+        python3 - "$NSHOT" <<'PYEOF2' || FAIL=1
+import sys
+d = open(sys.argv[1], 'rb').read()
+p = d.split(b'\n', 3)
+w, h = map(int, p[1].split())
+raw = p[3]
+
+def bright(row):
+    n = 0
+    for y in range(row * 17, row * 17 + 17):
+        for x in range(0, 120):
+            i = (y * w + x) * 3
+            if raw[i] + raw[i + 1] + raw[i + 2] > 180:
+                n += 1
+    return n
+
+r21, r22, r23, r32 = bright(21), bright(22), bright(23), bright(32)
+print('网卡场景 行21=%d 行22=%d 行23=%d 行32=%d' % (r21, r22, r23, r32))
+ok = r21 > 200 and r22 > 200 and r23 > 60 and r32 > 200
+sys.exit(0 if ok else 1)
+PYEOF2
+    else
+        echo "!! 网卡场景未捕获截图"
+        FAIL=1
+    fi
 fi
 
 rm -rf boot

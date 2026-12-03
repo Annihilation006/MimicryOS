@@ -183,7 +183,8 @@ struct Bootboot {
 
 const MMAP_FREE: u64 = 1;
 
-const MAX_FRAMES: usize = 1 << 20;
+// 1<<19 = 524288 帧 = 2GB，QEMU -m 1024M 只需 ~262144 帧；原 1<<20 的 128KB 位图是 .bss 里最大的一块
+const MAX_FRAMES: usize = 1 << 19;
 const BM_WORDS: usize = MAX_FRAMES / frame::WORD_BITS;
 
 static mut FRAME_BITMAP: [u64; BM_WORDS] = [0; BM_WORDS];
@@ -1000,7 +1001,8 @@ static mut FS: tmpfs::TmpFs = tmpfs::TmpFs::new();
 // SYS_SPAWN / shell run 读取 tmpfs ELF 用的内核侧缓冲。
 // 内核 syscall 不切栈, 在用户栈上开大数组会覆盖用户程序的栈帧,
 // 故放内核侧静态数组 (标量数组逐字节写在本裸机环境可靠)。
-static mut SPAWN_BIN: [u8; 256] = [0; 256];
+// 容量必须 >= tmpfs::FILE_CAP: FS.read 按后者作上限写入本缓冲。
+static mut SPAWN_BIN: [u8; tmpfs::FILE_CAP] = [0; tmpfs::FILE_CAP];
 
 // SYS_SPAWN 的装载窗口: 每个动态进程 2 页 (段 + 栈), 基址递增
 // BOOTBOOT 把 RAM 恒等映射成 2MB 大页, 4K map_page 插不进去 ——
@@ -1167,8 +1169,16 @@ unsafe fn spawn_netdrv_app() -> u64 {
 const NETSTACK_RUN: u64 = 0x0042_0000;
 const NETSTACK_STACK: u64 = 0x0046_0000;
 
+const NETSTACK_BIN: &[u8] = include_bytes!("net/netstack.bin");
+const NETSTACK_LEN: usize = NETSTACK_BIN.len();
+
+#[no_mangle]
+#[used]
+#[link_section = ".netstack_blob"]
+pub static NETSTACK_BLOB: [u8; NETSTACK_LEN] = *include_bytes!("net/netstack.bin");
+
 unsafe fn spawn_netstack_app() -> u64 {
-    let blob: &[u8] = include_bytes!("net/netstack.bin");
+    let blob: &[u8] = &NETSTACK_BLOB;
     if blob.is_empty() {
         return u64::MAX;
     }
@@ -1471,7 +1481,9 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
         // 1 = SYS_WRITE 的 Linux 兼容形态: fd1→行11, fd2→行14, fd3→行20, fd4→行21 (MFS),
         // fd5→行22 (网卡驱动服务), fd6→行23 (服务管理器), fd7→行24 (init),
         // fd8→行25 (内核诊断), fd9→行26 (svcmgr 诊断),
-        // fd10→行27 / fd11→行28 / fd12→行29 (init 三阶段诊断)
+        // fd10→行27 / fd11→行28 / fd12→行29 (init 三阶段诊断),
+        // fd13→行30 / fd14→行31 (快照客户端),
+        // fd15→行32 (协议栈服务)
         if f.rax == 1 && f.rdi >= 1 && f.rdi <= 15 {
             let row = match f.rdi {
                 2 => 14,
@@ -1487,6 +1499,7 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
                 12 => 29,
                 13 => 30,
                 14 => 31,
+                15 => 32,
                 _ => 11,
             };
             let len = if f.rdx > 64 { 64 } else { f.rdx } as usize;
@@ -2057,14 +2070,16 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         let nb: *mut u64 = core::ptr::addr_of_mut!(NETDRV_BRK_BASE);
         *nb = 0x0300_0000;
         rust_ipc_channel_init();
-        // 规范 N5: 既有固定通道 0/1/2/3 已存在端点能力, 标记为已占用,
-        // 动态创建从通道 4 开始。
+        // 规范 N5: 既有固定通道 0/1/2 已存在端点能力, 标记为已占用,
+        // 动态创建从通道 5 开始。帧通道两条单向通道占 3/4, 必须一并标记,
+        // 否则动态端点会落到 4 上, 与协议栈帧通道共用队列互相吞消息。
         {
             let used = core::ptr::addr_of_mut!(EP_CH_USED) as *mut bool;
             *used.add(0) = true;
             *used.add(1) = true;
             *used.add(2) = true;
             *used.add(3) = true;
+            *used.add(4) = true;
         }
         // init 的 READY 端点 (规范 I5): 动态创建一条通道, 令牌经 SYS_CAP_GET(4)
         // 交给 init, 也写进 svcmgr 令牌页让其回送 READY。
@@ -2099,6 +2114,7 @@ pub extern "C" fn rust_tasks_init() -> i32 {
         (*s).adopt_current(); // 现在跑着的 kernel_main/shell 是任务 0
         spawn_mfs_app(); // ring3 MFS 服务
         spawn_netdrv_app(); // ring3 网卡驱动服务 (网络规范 §2)
+        spawn_netstack_app(); // ring3 协议栈服务 (网络规范 §2, 依赖帧通道)
         let sa = core::ptr::addr_of_mut!(STACK_A) as u64 + 16384;
         let sb = core::ptr::addr_of_mut!(STACK_B) as u64 + 16384;
         let a = (*s).spawn(thread_alpha as u64, sa);
@@ -2222,15 +2238,11 @@ pub extern "C" fn rust_tasks_init() -> i32 {
                 include_bytes!("init/init.bin"),
             );
             if ilen > 0 {
-                // spawn_elf_image 直接从包装缓冲装载, 不读 tmpfs;
-                // 无需先写 tmpfs (其 256B 上限会截断大镜像并 return -7)。
+                // spawn_elf_image 直接从包装缓冲装载, 不读 tmpfs。
                 spawn_elf_image(core::slice::from_raw_parts(ip, ilen), b"", usize::MAX);
             }
-            // 规范 I1/I5: svcmgr 的 READY 端点令牌写令牌页；
             // 把 NASM 写的 svcmgr 包装成 tmpfs ELF，供 init 用 SYS_SPAWN 拉起。
-            const SVC_TOKEN: u64 = 0x003F_D004;
-            patch_user_region(SVC_TOKEN);
-            core::ptr::write_volatile(SVC_TOKEN as *mut u32, init_ready_ep());
+            // READY 端点令牌由 svcmgr 自己经 SYS_CAP_GET(4) 取, 不再依赖固定令牌页。
             static mut SVC_IMG: [u8; 512] = [0; 512];
             let sp = core::ptr::addr_of_mut!(SVC_IMG) as *mut u8;
             let slen = elfprog::build_image_code(

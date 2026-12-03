@@ -3,7 +3,7 @@
 
 pub const MAX_FILES: usize = 8;
 pub const NAME_LEN: usize = 12;
-pub const FILE_CAP: usize = 256;
+pub const FILE_CAP: usize = 512;
 
 #[derive(Clone, Copy)]
 pub struct TmpFile {
