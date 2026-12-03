@@ -132,6 +132,8 @@ jobs:
           cp kernel.elf boot/kernel.elf
           printf 'kernel=kernel.elf\n' > boot/sys/config
           /tmp/bootboot/mkbootimg/mkbootimg iso_build/myos.json iso_build/myos.img
+      - name: Run CI checks (boot + snapshot + net)
+        run: bash tools/ci.sh
       - name: Boot with NIC and capture diagnostics
         run: |
           rm -f /tmp/netshot.ppm /tmp/nets.log
