@@ -31,6 +31,8 @@ CFLAGS = $(TARGETFLAG) -m64 -mcmodel=large -ffreestanding -fno-pie -fno-stack-pr
 ASM = nasm
 ASMFLAGS = -f elf64
 OBJCOPY ?= objcopy
+# 交叉构建时一并传给 netdrv 子 Makefile 的 GAS 工具链
+CROSS_AS ?= as
 
 OBJS = kernel.o filesystem.mod.o mouse.mod.o desktop.mod.o png.mod.o font.o cpu.o idt.o interrupt.o pic.o console.o isr.o usermode.o vmo.o kbdrv.o capacct.o sysinfo.o spinlock.o ata.o ioport.o
 
@@ -110,7 +112,7 @@ ioport.o: ioport.S
 
 # 用户态网卡驱动服务 (AT&T 汇编): 平坦二进制, 网络规范 §8 装到 0x400000
 netdrv/netdrv.bin: netdrv/netdrv.S
-	$(MAKE) -C netdrv
+	$(MAKE) -C netdrv AS="$(CROSS_AS)" LD="$(LD)" OBJCOPY="$(OBJCOPY)"
 
 # 协议栈服务进程 (C): 平坦二进制, 网络规范 §8
 net/netstack.bin: net/netstack_main.c net/stack.c net/eth.c net/tcp.c net/dns.c net/frame.c net/netstack.ld net/build_netstack.sh

@@ -186,10 +186,21 @@ static int plat_recv_frame(void *ctx, uint8_t *buf, uint16_t cap)
     unsigned int cap_out = 0;
 
     for (;;) {
-        r = sys_call(SYS_IPC_RECV_NB, (long long)c->rx_ep,
-                     (long long)(unsigned long long)c->msg,
-                     (long long)RECV_MSG_MAX,
-                     (long long)(unsigned long long)&len_out);
+        /* 内核约定: rdi=端点 rsi=缓冲 rdx=长度输出指针 r8=能力输出指针。
+         * sys_call 桩把第 5 参放 r10, 第 4 参放 rdx; 这里长度输出占第 3 参,
+         * 能力输出走第 5 参会落到 r10 —— 内核从 r8 读, 故直接内联 asm 设 r8。 */
+        {
+            register long long cap_ptr __asm__("r8") =
+                (long long)(unsigned long long)&cap_out;
+            __asm__ volatile (
+                "int $0x80"
+                : "=a"(r)
+                : "a"((long long)SYS_IPC_RECV_NB), "D"((long long)c->rx_ep),
+                  "S"((long long)(unsigned long long)c->msg),
+                  "d"((long long)(unsigned long long)&len_out),
+                  "r"(cap_ptr)
+                : "%rcx", "%r11", "memory");
+        }
         if (r == -1) return 0;              /* 通道空 */
         break;
     }

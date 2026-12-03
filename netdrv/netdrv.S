@@ -511,11 +511,12 @@ frame_forward:
     mov %ecx, %eax
     mov %ax, 2(%rdi)
 
-    /* data */
-    lea L_msgbuf(%rip), %rdi
+    /* data: L_msgbuf 存的是消息区指针 */
+    mov L_msgbuf(%rip), %rdi
     add $4, %rdi
     mov %rsi, %rax
     add %r8, %rax
+    mov %rax, %rsi              /* 源 = 帧基址 + 本片偏移 */
     mov %ecx, %ecx
     cld
     rep movsb
@@ -531,7 +532,7 @@ frame_forward:
 5:
     /* SYS_IPC_SEND(4): rdi=端点令牌 rsi=消息 rdx=48 */
     mov -16(%rbp), %edi
-    lea L_msgbuf(%rip), %rsi
+    mov L_msgbuf(%rip), %rsi
     mov $48, %edx
     mov $SYS_IPC_SEND, %eax
     int $0x80
@@ -563,11 +564,10 @@ tx_poll:
     test %r12d, %r12d
     jz L_tx_none
 
-    /* 非阻塞收一条 48 字节消息: rdi=端点, rsi=缓冲, rdx=长度, rcx=长度输出 */
+    /* SYS_IPC_RECV_NB: rdi=端点, rsi=缓冲, rdx=长度输出指针, r8=能力输出指针 */
     mov %r12d, %edi
-    lea L_msgbuf(%rip), %rsi
-    mov $48, %edx
-    lea L_rx2_len_tmp(%rip), %rcx
+    mov L_msgbuf(%rip), %rsi
+    lea L_rx2_len_tmp(%rip), %rdx
     lea L_rx2_cap_tmp(%rip), %r8
     mov $SYS_IPC_RECV_NB, %eax
     int $0x80
@@ -575,8 +575,8 @@ tx_poll:
     je L_tx_none
 
     /* 消息布局: kind u8 @0, flags u8 @1, len u16 @2, data[44] @4
-     * L_msgbuf 是 RIP 相对地址, 重新取一份给后面用 */
-    lea L_msgbuf(%rip), %r13
+     * L_msgbuf 存的是消息区指针 */
+    mov L_msgbuf(%rip), %r13
     movzbl 0(%r13), %ebx        /* kind */
     movzbl 1(%r13), %r14d       /* flags */
     movzwl 2(%r13), %r15d       /* len */
