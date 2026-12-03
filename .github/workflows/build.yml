@@ -171,13 +171,13 @@ jobs:
         run: |
           rm -f /tmp/netshot.ppm /tmp/nets.log
           (
-            for i in $(seq 1 12); do
+            for i in $(seq 1 24); do
               sleep 5
               echo "screendump /tmp/netshot.ppm"
               sleep 1
             done
             echo quit
-          ) | timeout 90 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
+          ) | timeout 150 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
             -device rtl8139,netdev=n1 -netdev user,id=n1 \
             -display none -monitor stdio -d int -D /tmp/nets.log >/dev/null 2>&1
           ls -l /tmp/netshot.ppm /tmp/nets.log
