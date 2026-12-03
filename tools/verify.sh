@@ -30,10 +30,35 @@ printf 'kernel=kernel.elf\n' > boot/sys/config
     echo "打包失败:"; tail -5 /tmp/mim_verify_img.log; exit 1; }
 echo "   myos.img: $(stat -c%s iso_build/myos.img) bytes"
 
-echo "== 3/4 QEMU 启动截图 (${WAIT}s) =="
+echo "== 3/4 QEMU 启动截图 (轮询等 MFS 行21) =="
 rm -f "$SHOT"
-( sleep "$WAIT"; echo "screendump $SHOT"; sleep 2; echo quit ) | \
-    timeout $((WAIT + 20)) qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
+# MFS 的格式化+写盘+校验是 ATA PIO 逐扇区, 大镜像要 20-40s;
+# 轮询截屏, 行21 一有内容就收工, 最多等 75s
+(
+    for i in $(seq 1 15); do
+        sleep 5
+        echo "screendump $SHOT"
+        sleep 1
+        if [ -f "$SHOT" ] && python3 - "$SHOT" >/dev/null 2>&1 <<'PYEOF_BOOT'
+import sys
+d = open(sys.argv[1], 'rb').read()
+p = d.split(b'\n', 3)
+w, h = map(int, p[1].split())
+raw = p[3]
+n = 0
+for y in range(21 * 17, 21 * 17 + 17):
+    for x in range(0, 120):
+        i = (y * w + x) * 3
+        if raw[i] + raw[i + 1] + raw[i + 2] > 180:
+            n += 1
+sys.exit(0 if n > 100 else 1)
+PYEOF_BOOT
+        then
+            break
+        fi
+    done
+    echo quit
+) | timeout 100 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
     -display none -monitor stdio >/dev/null 2>&1
 [ -f "$SHOT" ] || { echo "未拿到截图"; exit 1; }
 
