@@ -195,6 +195,9 @@ ata_drv_read:
     movl %r14d, %eax
     shrl $16, %eax
     outb %al, %dx
+    movw $0x1F1, %dx
+    xor %eax, %eax
+    outb %al, %dx
     movw $0x1F7, %dx
     movb $0x20, %al
     outb %al, %dx
@@ -222,6 +225,9 @@ ata_drv_read:
     movw $0x1F5, %dx
     movl %r14d, %eax
     shrl $16, %eax
+    outb %al, %dx
+    movw $0x1F1, %dx
+    xor %eax, %eax
     outb %al, %dx
     movw $0x1F7, %dx
     movb $0x24, %al
@@ -287,6 +293,9 @@ ata_drv_write:
     movl %r14d, %eax
     shrl $16, %eax
     outb %al, %dx
+    movw $0x1F1, %dx
+    xor %eax, %eax
+    outb %al, %dx
     movw $0x1F7, %dx
     movb $0x30, %al
     outb %al, %dx
@@ -314,6 +323,9 @@ ata_drv_write:
     movw $0x1F5, %dx
     movl %r14d, %eax
     shrl $16, %eax
+    outb %al, %dx
+    movw $0x1F1, %dx
+    xor %eax, %eax
     outb %al, %dx
     movw $0x1F7, %dx
     movb $0x34, %al
