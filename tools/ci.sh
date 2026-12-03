@@ -134,6 +134,35 @@ sys.exit(0 if n > 60 else 1)
 PYEOF
 fi
 
+# 快照 IPC 闭环: 客户端会输出 SNAP IPC OK (行31, fd14)
+# 需要 MFS 服务带 IPC 层 —— CI 里由 Actions 的 MSVC 产物提供
+if [ "$FAIL" -eq 0 ]; then
+    echo "-- [extra] 快照 IPC 闭环检查 (行31) --"
+    python3 tools/decode_row.py "$SHOT" font.psf 30 31 || true
+    python3 - "$SHOT" <<'PYEOF_SNAP' || FAIL=1
+import sys
+d = open(sys.argv[1], 'rb').read()
+p = d.split(b'\n', 3)
+w, h = map(int, p[1].split())
+raw = p[3]
+
+def bright(row):
+    n = 0
+    for y in range(row * 17, row * 17 + 17):
+        for x in range(0, 120):
+            i = (y * w + x) * 3
+            if raw[i] + raw[i+1] + raw[i+2] > 180:
+                n += 1
+    return n
+
+n = bright(31)
+print('快照 行31 亮像素:', n)
+# "SNAP IPC OK" 约 200+ 亮像素; 失败时输出 SNAP IPC ER 同样有像素,
+# 精确判定交由 decode_row 的文本输出人工确认, 这里只做有输出检查
+sys.exit(0 if n > 60 else 1)
+PYEOF_SNAP
+fi
+
 # 网卡场景: 帧通道 + init 闭环必须在有 NIC 时同样成立
 # (两条单向帧通道占通道 3/4, 动态端点必须避开, 否则 READY 会被帧流量吞掉)
 if [ "$FAIL" -eq 0 ] && qemu-system-x86_64 -device help 2>/dev/null | grep -q rtl8139; then

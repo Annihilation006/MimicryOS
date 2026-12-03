@@ -75,11 +75,11 @@ jobs:
       - name: Compile with MSVC C89
         working-directory: mfs
         shell: cmd
-        run: cl /c /nologo /utf-8 /Za /kernel /GS- /Gs9999999 /Zl /O1 /Gy mfs_win.c mfs_base.c mfs_tree.c mfs_ops.c mfs_log.c mfs_compact.c mfs_mkmfs.c
+        run: cl /c /nologo /utf-8 /Za /kernel /GS- /Gs9999999 /Zl /O1 /Gy mfs_win.c mfs_base.c mfs_tree.c mfs_ops.c mfs_log.c mfs_compact.c mfs_ipc.c mfs_mkmfs.c
       - name: Link fixed base
         working-directory: mfs
         shell: cmd
-        run: link /nologo /FIXED /BASE:0x400000 /ENTRY:mfs_main /SUBSYSTEM:NATIVE /NODEFAULTLIB /MERGE:.rdata=.text /OUT:mfs.exe mfs_win.obj mfs_base.obj mfs_tree.obj mfs_ops.obj mfs_log.obj mfs_compact.obj mfs_mkmfs.obj
+        run: link /nologo /FIXED /BASE:0x400000 /ENTRY:mfs_main /SUBSYSTEM:NATIVE /NODEFAULTLIB /MERGE:.rdata=.text /OUT:mfs.exe mfs_win.obj mfs_base.obj mfs_tree.obj mfs_ops.obj mfs_log.obj mfs_compact.obj mfs_ipc.obj mfs_mkmfs.obj
       - name: Extract text section
         working-directory: mfs
         shell: cmd
@@ -89,19 +89,33 @@ jobs:
       - name: Show size
         working-directory: mfs
         shell: cmd
-        run: dir mfs.bin
+        run: dir mfs.bin layout.bin
       - uses: actions/upload-artifact@v4
         with:
           name: mfs-flat
-          path: mfs/mfs.bin
+          path: |
+            mfs/mfs.bin
+            mfs/layout.bin
           if-no-files-found: error
 
   image:
     runs-on: ubuntu-latest
+    needs:
+      - mfs-flat
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
         run: sudo apt-get update && sudo apt-get install -y nasm clang binutils make git qemu-system-x86 python3
+      - name: Fetch MSVC-built MFS flat image
+        uses: actions/download-artifact@v4
+        with:
+          name: mfs-flat
+          path: mfs-artifact
+      - name: Use the MSVC-built mfs.bin
+        run: |
+          cp mfs-artifact/mfs.bin mfs/mfs.bin
+          cp mfs-artifact/layout.bin mfs/layout.bin
+          ls -l mfs/mfs.bin mfs/layout.bin
       - uses: dtolnay/rust-toolchain@stable
       - name: Add bare-metal target
         run: rustup target add x86_64-unknown-none
