@@ -120,6 +120,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Add bare-metal target
         run: rustup target add x86_64-unknown-none
+      - name: Build mkbootimg
+        run: |
+          git clone --depth 1 https://gitlab.com/bztsrc/bootboot.git /tmp/bootboot
+          make -C /tmp/bootboot/mkbootimg
       - name: Build kernel
         run: make kernel.elf
       - name: Package image
