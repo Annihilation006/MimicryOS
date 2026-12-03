@@ -134,32 +134,54 @@ sys.exit(0 if n > 60 else 1)
 PYEOF
 fi
 
-# 快照 IPC 闭环: 客户端会输出 SNAP IPC OK (行31, fd14)
+# 快照 IPC 闭环: 客户端最终输出 SNAP IPC OK (行31, fd14)
 # 需要 MFS 服务带 IPC 层 —— CI 里由 Actions 的 MSVC 产物提供
 if [ "$FAIL" -eq 0 ]; then
     echo "-- [extra] 快照 IPC 闭环检查 (行31) --"
     python3 tools/decode_row.py "$SHOT" font.psf 30 31 || true
     python3 - "$SHOT" <<'PYEOF_SNAP' || FAIL=1
+import struct
 import sys
+
 d = open(sys.argv[1], 'rb').read()
 p = d.split(b'\n', 3)
 w, h = map(int, p[1].split())
 raw = p[3]
 
-def bright(row):
-    n = 0
-    for y in range(row * 17, row * 17 + 17):
-        for x in range(0, 120):
-            i = (y * w + x) * 3
-            if raw[i] + raw[i+1] + raw[i+2] > 180:
-                n += 1
-    return n
+fd = open('font.psf', 'rb').read()
+_ver, hsize, _f, nglyph, charsize = struct.unpack('<IIIII', fd[4:24])
+height, width = struct.unpack('<II', fd[24:32])
+bpl = (width + 7) // 8
+table = {}
+for g in range(nglyph):
+    base = hsize + g * charsize
+    blob = bytes(fd[base + y * bpl] for y in range(height))
+    table.setdefault(blob, g)
 
-n = bright(31)
-print('快照 行31 亮像素:', n)
-# "SNAP IPC OK" 约 200+ 亮像素; 失败时输出 SNAP IPC ER 同样有像素,
-# 精确判定交由 decode_row 的文本输出人工确认, 这里只做有输出检查
-sys.exit(0 if n > 60 else 1)
+def lit(x, y):
+    if x < 0 or y < 0 or x >= w or y >= h:
+        return False
+    i = (y * w + x) * 3
+    return raw[i] + raw[i + 1] + raw[i + 2] > 180
+
+def cell(row, col):
+    y0 = row * 17
+    return bytes(
+        sum((1 << (width - 1 - x)) for x in range(width)
+            if lit(col * (width + 1) + x, y0 + y))
+        for y in range(height)
+    )
+
+# 行31 的最终态是 "SNAP IPC OK"
+row = 31
+text = ''
+for col in range(14):
+    g = table.get(cell(row, col))
+    text += chr(g) if g and 32 <= g < 127 else ('?' if g is None else ' ')
+text = text.rstrip()
+print('快照行31 文本: %r' % text)
+# 成功时形如 "SNAP IPC OK"; 字形匹配可能有偏差, 因此只要求含 OK
+sys.exit(0 if ('OK' in text and 'SNAP' in text) else 1)
 PYEOF_SNAP
 fi
 

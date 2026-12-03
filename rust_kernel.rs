@@ -1460,11 +1460,23 @@ pub extern "C" fn rust_syscall_entry(frame: *mut syscall::SyscallFrame) -> u64 {
         }
         // 0 = SYS_READ (Linux ABI): rdi=fd rsi=buf rdx=len, 从 kbdrv 汇编队列取
         // 17/18 = BLKRD/BLKWR: rdi=令牌 rsi=lba rdx=扇区数 r8=缓冲 (MFS 等 ring3 文件系统用)
+        // 缓冲是用户虚拟地址: 内核侧的 ATA 汇编用 rep insw/outsw 直接按该地址访存,
+        // 必须先转成内核直映射地址, 否则会拿用户地址当内核指针用而页错误。
         if f.rax == 17 || f.rax == 18 {
             let op = f.rax;
             f.rax = if fb_cap_check(f.rdi as u32) {
                 let cnt = if f.rdx > 8 { 8 } else { f.rdx } as u16;
-                let r = if op == 17 { ata_drv_read(f.rsi, cnt, f.r8 as *mut u8) } else { ata_drv_write(f.rsi, cnt, f.r8 as *const u8) };
+                let uva = f.r8;
+                let kva = if frame::DIRECT {
+                    (uva + frame::DIRECT_BASE) as u64
+                } else {
+                    uva
+                };
+                let r = if op == 17 {
+                    ata_drv_read(f.rsi, cnt, kva as *mut u8)
+                } else {
+                    ata_drv_write(f.rsi, cnt, kva as *const u8)
+                };
                 if r == 0 { 0 } else { u64::MAX }
             } else {
                 u64::MAX
