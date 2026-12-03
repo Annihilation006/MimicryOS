@@ -119,10 +119,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y nasm clang binutils make git qemu-system-x86 python3
       - name: Pin QEMU 8.2.2 (10.x 的 ATA PIO 写行为不兼容)
         run: |
-          curl -sL http://archive.ubuntu.com/ubuntu/pool/main/q/qemu/qemu-system-x86_8.2.2+ds-0ubuntu1.18_amd64.deb -o /tmp/qemu8.deb
-          curl -sL http://archive.ubuntu.com/ubuntu/pool/main/q/qemu/qemu-system-common_8.2.2+ds-0ubuntu1.18_amd64.deb -o /tmp/qemuc8.deb
-          sudo dpkg -i /tmp/qemu8.deb /tmp/qemuc8.deb
-          sudo apt-mark hold qemu-system-x86 qemu-system-common >/dev/null
+          cd /tmp
+          curl -sL http://archive.ubuntu.com/ubuntu/pool/main/q/qemu/qemu-system-x86_8.2.2+ds-0ubuntu1.18_amd64.deb -o qemu8.deb
+          curl -sL http://archive.ubuntu.com/ubuntu/pool/main/q/qemu/qemu-system-common_8.2.2+ds-0ubuntu1.18_amd64.deb -o qemuc8.deb
+          curl -sL http://archive.ubuntu.com/ubuntu/pool/main/q/qemu/qemu-system-data_8.2.2+ds-0ubuntu1.18_all.deb -o qemud8.deb
+          sudo dpkg -i qemu8.deb qemuc8.deb qemud8.deb
+          sudo apt-mark hold qemu-system-x86 qemu-system-common qemu-system-data >/dev/null
           qemu-system-x86_64 --version | head -1
       - name: Fetch MSVC-built MFS flat image
         uses: actions/download-artifact@v4
@@ -163,10 +165,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y nasm clang binutils make git qemu-system-x86 python3
       - name: Pin QEMU 8.2.2 (10.x 的 ATA PIO 写行为不兼容)
         run: |
-          curl -sL http://archive.ubuntu.com/ubuntu/pool/main/q/qemu/qemu-system-x86_8.2.2+ds-0ubuntu1.18_amd64.deb -o /tmp/qemu8.deb
-          curl -sL http://archive.ubuntu.com/ubuntu/pool/main/q/qemu/qemu-system-common_8.2.2+ds-0ubuntu1.18_amd64.deb -o /tmp/qemuc8.deb
-          sudo dpkg -i /tmp/qemu8.deb /tmp/qemuc8.deb
-          sudo apt-mark hold qemu-system-x86 qemu-system-common >/dev/null
+          cd /tmp
+          curl -sL http://archive.ubuntu.com/ubuntu/pool/main/q/qemu/qemu-system-x86_8.2.2+ds-0ubuntu1.18_amd64.deb -o qemu8.deb
+          curl -sL http://archive.ubuntu.com/ubuntu/pool/main/q/qemu/qemu-system-common_8.2.2+ds-0ubuntu1.18_amd64.deb -o qemuc8.deb
+          curl -sL http://archive.ubuntu.com/ubuntu/pool/main/q/qemu/qemu-system-data_8.2.2+ds-0ubuntu1.18_all.deb -o qemud8.deb
+          sudo dpkg -i qemu8.deb qemuc8.deb qemud8.deb
+          sudo apt-mark hold qemu-system-x86 qemu-system-common qemu-system-data >/dev/null
           qemu-system-x86_64 --version | head -1
       - uses: dtolnay/rust-toolchain@stable
       - name: Add bare-metal target
