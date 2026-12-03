@@ -48,10 +48,36 @@ if [ "$FAIL" -eq 0 ]; then
 fi
 
 if [ "$FAIL" -eq 0 ]; then
-    echo "-- [4/5] QEMU 无头启动 --"
+    echo "-- [4/5] QEMU 无头启动 (轮询等 MFS 行21 出现) --"
+    # Actions runner 比本机慢, MFS 的格式化+写盘+校验 (ATA PIO) 可能要 20s+;
+    # 轮询截屏, 一旦行21 有内容 (MFS RING3 OK 或任何 Ring3 输出) 就收工
     rm -f "$SHOT"
-    ( sleep 15; echo "screendump $SHOT"; sleep 2; echo quit ) | \
-        timeout 40 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
+    (
+        for i in $(seq 1 12); do
+            sleep 5
+            echo "screendump $SHOT"
+            sleep 1
+            if [ -f "$SHOT" ] && python3 - "$SHOT" >/dev/null 2>&1 <<'PYEOF_BOOT'
+import sys
+d = open(sys.argv[1], 'rb').read()
+p = d.split(b'\n', 3)
+w, h = map(int, p[1].split())
+raw = p[3]
+# 行21 (MFS RING3 OK) 的亮像素
+n = 0
+for y in range(21 * 17, 21 * 17 + 17):
+    for x in range(0, 120):
+        i = (y * w + x) * 3
+        if raw[i] + raw[i + 1] + raw[i + 2] > 180:
+            n += 1
+sys.exit(0 if n > 100 else 1)
+PYEOF_BOOT
+            then
+                break
+            fi
+        done
+        echo quit
+    ) | timeout 90 qemu-system-x86_64 -hda iso_build/myos.img -m 1024M \
         -display none -monitor stdio >/dev/null 2>&1
     [ -f "$SHOT" ] || { echo "!! 未捕获到屏幕截图"; FAIL=1; }
 fi
